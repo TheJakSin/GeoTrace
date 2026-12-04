@@ -61,11 +61,9 @@ def test_qml_polygon_selection_attribute_update_and_undo(tmp_path):
         QTest.qWait(50)
         assert window.findChild(QObject, 'noteField').property('text') == ''
         original = backend.result
-        window.findChild(QObject, 'modeTabs').setProperty('currentIndex', 1)
-        QTest.qWait(100)
-        click = canvas.mapToScene(QPointF(canvas.width()*.75,canvas.height()*.5))
-        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, click.toPoint())
-        QTest.qWait(50)
+        assert window.findChild(QObject, 'promptOptions') is None
+        h,w=raster.valid.shape
+        backend.addHint(w*.75,h*.5,1,512)
         assert backend.data['hintCount'] == 1
         backend.addHint(10,10,0,512)
         backend.runPrompt(0,22)

@@ -35,17 +35,38 @@ def group_record(document,sheet_id,group=0):
         color='#%02x%02x%02x'%tuple(sheet.result.colors[group-1]) if group else '#eef1f6')
 
 
-def paint_groups(document,raster,first,second,path):
-    rgba=np.zeros((*raster.valid.shape,4),np.uint8)
-    for record,color in ((first,(53,106,195)),(second,(215,129,25))):
-        if not record.get('group'):continue
-        sheet=document.sheet(record['sheet'])
-        if sheet is None or sheet.result is None:continue
-        mask=np.zeros(raster.valid.shape,np.uint8)
-        reproject((sheet.result.labels==record['group']).astype('uint8'),mask,
-            src_transform=sheet.raster.transform,src_crs=sheet.raster.crs_wkt,
-            dst_transform=raster.transform,dst_crs=DISPLAY_CRS,resampling=Resampling.nearest,num_threads=1)
-        mask=mask.astype(bool)&raster.valid
-        border=cv2.morphologyEx(mask.astype('uint8'),cv2.MORPH_GRADIENT,np.ones((3,3),np.uint8)).astype(bool)&raster.valid
-        rgba[mask,:3]=color;rgba[mask,3]=55;rgba[border,:3]=color;rgba[border,3]=230
+def paint_groups(document,raster,first,second,path,additional=(),cache=None):
+    """Project each picked sheet at most once while the map view stays fixed."""
+    selected = {}
+    for record in (second,*additional):
+        if record.get('group'):
+            selected.setdefault(record['sheet'], []).append(record['group'])
+    layers = [(sheet,groups,(215,129,25)) for sheet,groups in selected.items()]
+    if first.get('group'):
+        layers.append((first['sheet'],[first['group']],(53,106,195)))
+    rgba = np.zeros((*raster.valid.shape,4),np.uint8)
+    kernel = np.ones((3,3),np.uint8)
+    for identity,groups,color in layers:
+        sheet = document.sheet(identity)
+        if sheet is None or sheet.result is None:
+            continue
+        key = identity,id(sheet.result.labels),raster.transform,raster.valid.shape
+        projected = cache.get(key) if cache is not None else None
+        if projected is None:
+            projected = np.zeros(raster.valid.shape,np.uint16)
+            reproject(sheet.result.labels,projected,src_transform=sheet.raster.transform,
+                      src_crs=sheet.raster.crs_wkt,dst_transform=raster.transform,dst_crs=DISPLAY_CRS,
+                      resampling=Resampling.nearest,num_threads=1)
+            if cache is not None:
+                cache[key] = projected
+                while len(cache)>5:
+                    cache.popitem(last=False)
+        elif cache is not None:
+            cache.move_to_end(key)
+        mask = np.isin(projected,groups) & raster.valid
+        border = cv2.morphologyEx(mask.astype(np.uint8),cv2.MORPH_GRADIENT,kernel).astype(bool) & raster.valid
+        rgba[mask,:3]=color
+        rgba[mask,3]=55
+        rgba[border,:3]=color
+        rgba[border,3]=230
     Image.fromarray(rgba).save(Path(path))

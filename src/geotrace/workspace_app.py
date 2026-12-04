@@ -1,5 +1,6 @@
 """The area workspace extends the established editor instead of replacing it."""
 import base64
+from collections import OrderedDict
 from contextlib import contextmanager
 import copy
 from datetime import datetime
@@ -20,16 +21,25 @@ from shapely.geometry import Point, box, LineString
 
 from .app import Backend
 from .attributes import defaults, validate_schema, values_for
-from .cartography import preview_overlay, layout_defaults, validate_layout, layout_svg, write_layout, map_image
+from .cartography import preview_overlay, save_line_overlay, layout_defaults, validate_layout, layout_svg, write_layout, map_image
 from .core import Result, save_preview, save_overlay, segment
 from .document import Document, load_document, save_document, _copy_result
 from .linework import detect_lines, validate_type, draw_line, split_line, join_lines, drag_line, edit_vertex
-from .quality import prepare_job, quality_job, Cancelled, progress_scope
+from .quality import prepare_job, quality_job, release_preparation, Cancelled, progress_scope
 from .region import read_kml, save_area_preview
 from .spatial import DISPLAY_CRS, measurements, measurement_label, project_geometry
 from .styles import validate_style
 from .workspace_export import export_workspace
 from .editing import transform_geometry
+
+
+def sheet_count_label(count):
+    remainder = count % 100
+    if 11 <= remainder <= 14:
+        suffix = 'листов'
+    else:
+        suffix = {1:'лист',2:'листа',3:'листа',4:'листа'}.get(count%10,'листов')
+    return f'{count} {suffix}'
 
 
 def seam_sites(document, result):
@@ -80,6 +90,30 @@ def seam_sites(document, result):
     return records[:120]
 
 
+def seam_job(document, result):
+    from .seam_alignment import align_seam, find_seam_alignments, pixel_bounds
+    output = seam_sites(document,result)
+    blocked = [i for i,f in enumerate(result.features)
+               if f['properties']['class_id'] in document.settings.get('hidden_classes',[])]
+    suggestions=[]
+    for record in find_seam_alignments(document,result):
+        try:
+            align_seam(result,record,blocked)
+        except ValueError:
+            continue
+        suggestions.append(dict(bounds=pixel_bounds(record,result.raster),tool=5,marker={},
+                                reason=f"Продолжение контакта · {record['names'][0]} / {record['names'][1]} · {record['offset_pixels']:.1f} пикселя",
+                                alignment=record))
+    return suggestions+output
+
+
+def seam_preview_job(document,result,record,blocked,folder):
+    from .seam_alignment import align_seam
+    output=align_seam(result,record,blocked)
+    preview_overlay(document,output,Path(folder)/'edit-preview.png')
+    return output
+
+
 def build_workspace(document, folder):
     canvas = document.canvas()
     result = document.compose(canvas)
@@ -113,6 +147,14 @@ def import_sheets(document, paths, folder):
     return build_workspace(document, folder)
 
 
+def import_tutorial_sheets(document, folder):
+    from .tutorial import write_sources
+
+    document.settings['portable_sources'] = True
+    paths = write_sources(Path(folder)/'tutorial-sources')
+    return import_sheets(document, paths, folder)
+
+
 def open_workspace(path, folder):
     document = load_document(path, Path(folder)/'sources')
     if document.manual is not None and CRS.from_wkt(document.manual.raster.crs_wkt)==CRS.from_string(DISPLAY_CRS):
@@ -123,9 +165,9 @@ def open_workspace(path, folder):
     return build_workspace(document, folder)
 
 
-def prepare_sheet(raster, token, folder):
+def prepare_sheet(raster, token, folder, detail=None):
     save_preview(raster, Path(folder)/'palette-source.png')
-    return prepare_job(raster, token, folder)
+    return prepare_job(raster, token, folder, detail)
 
 
 def recognise_sheet(document, token, groups, folder, samples, palette):
@@ -144,26 +186,63 @@ def recognise_sheet(document, token, groups, folder, samples, palette):
     return document, canvas, output, info
 
 
-def recognise_all(document, folder):
-    """A bounded queue: one full sheet at a time, outside the KML mask."""
-    checks=[]
-    total=len(document.sheets)
-    for index,sheet in enumerate(document.sheets):
+def prepare_batch(document, scope, folder):
+    from .digitising_scope import sheet_scope
+    from .quality import prepare
+    recipes = {}
+    total = len(document.sheets)
+    for index, sheet in enumerate(document.sheets):
+        raster, _, _ = sheet_scope(sheet, document.area if scope == 'clip' else None)
+        if raster is None:
+            continue
+        with progress_scope(100*index/total, 1/total, f'{index+1}/{total} · {sheet.name} · '):
+            palette = prepare(raster, folder).palette
+        recipes[sheet.id] = dict(palette=palette, samples=[], groups=list(range(1, len(palette)+1)))
+    if not recipes:
+        raise ValueError('В выбранном контуре нет листов для обработки.')
+    return recipes
+
+
+def recognise_all(document, folder, scope='full', recipes=None, fresh=False):
+    """Recognise one sheet at a time, keeping the previous project available."""
+    from .digitising_scope import sheet_scope, update_sheet, window_detail
+    checks = []
+    total = len(document.sheets)
+    processed = 0
+    for index, sheet in enumerate(document.sheets):
+        if recipes is not None and sheet.id not in recipes:
+            continue
+        raster, area, window = sheet_scope(sheet, document.area if scope == 'clip' else None)
+        if raster is None:
+            continue
         token = uuid.uuid4().hex
-        prefix=f'{index+1}/{total} · {sheet.name} · '
-        with progress_scope(100*index/total,.2/total,prefix):
-            prepared = prepare_job(sheet.raster, token, folder)
-        recipe=sheet.recipe
-        groups=recipe.get('groups',list(range(1,len(prepared['palette'])+1)))
-        with progress_scope(100*(index+.2)/total,.8/total,prefix):
-            output, info = quality_job(sheet.raster, sheet.result, token, groups, folder,
-                                       recipe.get('samples',()),recipe.get('palette',prepared['palette']))
-        document.set_sheet_result(sheet.id, output)
-        checks.append((sheet.raster,info['sites']))
-    canvas=document.canvas();result=document.compose(canvas)
-    preview_overlay(document,result,Path(folder)/'auto-preview.png')
-    sites=[site for source,items in checks for site in project_review(items,source,canvas)]
-    return document,canvas,result,dict(sites=sites[:240])
+        prefix = f'{index+1}/{total} · {sheet.name} · '
+        try:
+            with progress_scope(100*index/total, .2/total, prefix):
+                detail = window_detail(sheet.raster, raster, window)
+                prepared = prepare_job(raster, token, folder, detail)
+                del detail
+            recipe = recipes[sheet.id] if recipes is not None else ({} if fresh else sheet.recipe)
+            groups = recipe.get('groups', list(range(1, len(prepared['palette'])+1)))
+            with progress_scope(100*(index+.2)/total, .8/total, prefix):
+                previous = sheet.result if area is None else None
+                output, info = quality_job(raster, previous, token, groups, folder,
+                                           recipe.get('samples', ()), recipe.get('palette', prepared['palette']))
+        finally:
+            release_preparation(token)
+        document.set_sheet_result(sheet.id, update_sheet(sheet, output, area))
+        if scope == 'full':
+            sheet.recipe = dict(groups=groups, samples=recipe.get('samples', []),
+                                palette=recipe.get('palette', prepared['palette']))
+        checks.append((raster, info['sites']))
+        processed += 1
+    if not processed:
+        raise ValueError('В выбранной области нет листов с подготовленными палитрами.')
+    canvas = document.canvas()
+    result = document.compose(canvas)
+    preview_overlay(document, result, Path(folder)/'auto-preview.png')
+    sites = [site for source, items in checks for site in project_review(items, source, canvas)]
+    return document, canvas, result, dict(sites=sites[:240])
 
 
 def detect_sheet_lines(raster,types,folder):
@@ -212,7 +291,8 @@ def preview_smoothing(document,result,mode,strength,identities,folder):
     def check():
         if (Path(folder)/'smooth-cancel').exists():raise Cancelled('Предпросмотр сглаживания отменён.')
     output,info=smooth_result(document,result,mode,strength,identities,check)
-    preview_overlay(document,output,Path(folder)/'edit-preview.png')
+    if info['changed']:
+        preview_overlay(document,output,Path(folder)/'edit-preview.png',labels_ready=True)
     return output,info
 
 
@@ -288,26 +368,64 @@ def export_layout(document, result, settings, path, atlas=False):
     return write_layout(document, result, settings, path, atlas=atlas)
 
 
-def connection_live_job(context,generation,result,drag,dx,dy,tolerance,preferred):
-    from .boundary_connect import connect_drag,preview
+def boundary_drag_plan(context,drag,dx,dy,tolerance,mode,preferred):
+    if mode=='vertices':
+        return dict(changed=drag.changes(dx,dy))
+    from .boundary_drag import JunctionDrag, bounded_drag
+    if isinstance(drag,JunctionDrag):
+        from .boundary_connect import contact_sections
+        paths,changes,_,message=bounded_drag(context.result,drag,dx,dy,tolerance,context)
+        shared = []
+        if mode=='connect':
+            for arm,path in zip(drag.arms,paths):
+                if len(arm.owners)==2:
+                    a,b = (i for i,_ in arm.owners)
+                    shared.extend(contact_sections(context,changes[a],changes[b],path))
+        return dict(arc=None,paths=paths,changed=changes,shared=shared,message=message,
+                    involved=sorted(changes),snapped=False,target=None)
+    if mode=='connect':
+        from .boundary_connect import connect_drag
+        return connect_drag(context,drag,dx,dy,tolerance,preferred)
+    arc,changes,_,message=bounded_drag(context.result,drag,dx,dy,tolerance,context)
+    return dict(arc=arc,changed=changes,message=message)
+
+
+def connection_live_job(context,generation,result,drag,dx,dy,tolerance,mode,preferred):
+    from .boundary_connect import preview
+    plan=None
     try:
-        plan=connect_drag(context,drag,dx,dy,tolerance,preferred);live=preview(context,plan)
+        plan=boundary_drag_plan(context,drag,dx,dy,tolerance,mode,preferred)
+        if mode=='connect' or 'paths' in plan:
+            live=preview(context,plan)
+        elif mode=='vertices':
+            live=dict(valid=True, arc=[], target=None, limited=False,
+                      paths=[[dict(x=p['x']+p['weight']*dx, y=p['y']+p['weight']*dy) for p in path]
+                             for path in drag.guide()])
+        else:
+            arc,changes,message=plan['arc'],plan['changed'],plan['message']
+            live=dict(valid=True,arc=[dict(x=float(x),y=float(y)) for x,y in [context.inverse*tuple(p) for p in arc]],
+                      areas=[],objects=[dict(result.features[i]['properties']) for i in changes],
+                      snapped=False,target=None,limited=bool(message),message=message)
     except ValueError as exc:live=dict(valid=False,message=str(exc),arc=[],areas=[],objects=[])
-    return generation,result,live
+    if live['valid']:
+        from .display import replaced_outlines
+        plan['replaced_outlines'] = replaced_outlines(result,plan['changed'])
+    if mode!='vertices' and (not live['valid'] or live.get('limited')):
+        from .boundary_drag import JunctionDrag
+        start = drag.center if isinstance(drag,JunctionDrag) else drag.pixels[np.argmax(drag.weights)]
+        x,y=start+(dx,dy)
+        live['blockedPoint']=dict(x=float(x),y=float(y))
+    live['requested']=[dx,dy]
+    return generation,result,live,(dx,dy),plan
 
 
-def connection_finish_job(context,drag,dx,dy,tolerance,preferred,folder,document):
-    from .boundary_connect import connect_drag,finish
-    output=finish(context,connect_drag(context,drag,dx,dy,tolerance,preferred))
-    preview_overlay(document,output,Path(folder)/'edit-preview.png')
-    return output
-
-
-def connection_span_job(context,drag,tolerance,anchor,folder,document):
-    from .boundary_connect import connect_span,finish,preview
-    plan=connect_span(context,drag,tolerance,anchor)
-    output=finish(context,plan);output.boundary_preview=preview(context,plan)
-    preview_overlay(document,output,Path(folder)/'edit-preview.png')
+def connection_finish_job(context,drag,dx,dy,tolerance,preferred,mode,plan=None):
+    from .boundary_connect import finish
+    plan=plan if plan is not None else boundary_drag_plan(context,drag,dx,dy,tolerance,mode,preferred)
+    message=plan.get('message','')
+    output=finish(context,plan)
+    if message:
+        output.edit_status=f'Граница сдвинута до допустимого положения. {message}'
     return output
 
 
@@ -324,11 +442,14 @@ class WorkspaceBackend(Backend):
     def __init__(self, *args, **kwargs):
         self.connection_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="geotrace-connection")
         self.connection_generation=0;self.connection_future=None;self.connection_pending=None
-        self.connection_geo=None;self.connection_first=None;self.connection_span=None;self.connection_target=None
+        self.connection_geo=None;self.connection_target=None;self.connection_plan=None
+        self.display_drag = None
+        self.edit_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="geotrace-edit")
         self.document = Document()
         from threading import Event
         self.update_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='geotrace-update')
         self.update_future=None;self.update_cancel=Event();self.update_progress=(0,0);self.update_release=None
+        self.update_automatic = False
         self.workspace_future = None
         self.workspace_kind = ''
         self.pending_document = None
@@ -347,7 +468,17 @@ class WorkspaceBackend(Backend):
         self.line_continue = None
         self.matching_a={}
         self.matching_b={}
+        self.matching_cache = OrderedDict()
         self.matching_apply=False
+        self.workspace_preview = True
+        self.batch_recipes = {}
+        self.batch_confirmed = set()
+        self.batch_scope = 'clip'
+        self.batch_mode = ''
+        self.batch_signature = None
+        self.batch_apply = False
+        self.palette_raster = None
+        self.vertex_marks = {}
         self.polygon_epoch=0
         self.polygon_view_key=None
         self.rebuild_selected_ids=[]
@@ -356,18 +487,26 @@ class WorkspaceBackend(Backend):
         self.detail_tiles=DetailTiles(self.detail_pool,Path(self.temp.name)/'detail-tiles')
         self.prepare_on_import = False
         recent = self.settings.value('workspace/recent', [], type=list)
-        self.notify(boundaryMode='move',connectionLive={},connectionInfo='',connectionStage=0,connectionPoints=[],connectionAnchor='neighbor',workspaceEnabled=True, sheets=[], projectClasses=[], activeSheet='', lineTypes=[], lineCount=0,
+        self.notify(boundaryMode='move',connectionLive={},
+                    autoDisplay=True,reviewCoverage='',lineEndPreview={},
+                    workspaceEnabled=True, tutorialActive=False, tutorialExported=False, sheets=[], projectClasses=[], activeSheet='', lineTypes=[], lineCount=0,
                     lineMode=False, lineTool='select', lineVisible=True, lineLocked=False, polygonsLocked=False,
                     linesUrl='', lineDraft=[], lineSelected=[], lineSelection={}, lineSelectionPaths=[], lineFields=[], linePreviewCount=0,
                     paletteInputUrl='', paletteWidth=1, paletteHeight=1, selectionMeasurement='',
                     summary={}, layoutPreviewUrl='', layoutPages=0, layoutTemplates=[], recentProjects=recent,
-                    classMappings=[], checkpointItems=[], workspacePanel='',
+                    classMappings=[], checkpointItems=[], workspacePanel='',sheetCountLabel='0 листов',
                     polygonPaths=[],polygonEpoch=0,drawClassId=0,groupFocusId=0,hiddenClassIds=[],
                     editStrokeWidth=float(self.settings.value('editor/strokeWidth',1.4)),
                     detailUrl='', detailRect={}, detailLabels=[],detailTiles=[], lineDragPreview=[],
-                    updateState='idle',updateMessage='Проверьте наличие новой версии.',updateProgress=0,updateVersion='',updateNotes='',
-                    groupMatching=False,matchingSide='A',matchingA={},matchingB={},matchingUrl='',
+                    automaticUpdatesEnabled=self.settings.value('updates/automatic',True,type=bool),
+                    updateAutoOpen=False, updateState='idle',updateMessage='Проверьте наличие новой версии.',updateProgress=0,updateVersion='',updateNotes='',
+                    groupMatching=False,matchingSide='A',matchingA={},matchingB={},matchingUrl='',matchingSources=[],matchingSheet='',
+                    batchMode='',batchScope='clip',batchPalettes=[],paletteBatch=False,autoStale=False,
+                    vertexMode='drag',vertexMarks=[],snapType='both',snapRadius=8,snapIntersections=False,
+                    floatingActions=self.settings.value('editor/floatingActions', True, type=bool),
                     status='Создайте проект участка: добавьте KML и листы карты.')
+
+    batchPalettesPrepared = Signal()
 
     def task(self, kind, function, *args, quality=False):
         if self.data['busy']:
@@ -380,13 +519,19 @@ class WorkspaceBackend(Backend):
                 (Path(self.temp.name)/name).unlink(missing_ok=True)
         self.workspace_future = self.pool.submit(function, *args)
         self.kind = 'quality_segment' if kind == 'recognise' else kind
-        self.notify(busy=True, error=False, qualityBusy=quality, qualityCancelPending=False, qualityProgress=0,
-                    status={'import':'Добавляю листы и совмещаю координаты…', 'open':'Открываю проект участка…',
-                    'rebuild':'Собираю общий результат…', 'prepare':'Готовлю полный лист…', 'recognise':'Оцифровываю лист…',
-                    'recognise_all':'Оцифровываю листы по очереди…', 'save':'Сохраняю проект участка…',
-                    'autosave_workspace':'Создаю копию восстановления…', 'export_workspace':'Сохраняю слои GeoPackage…',
-                    'detect_lines':'Бета-поиск линейных объектов…', 'layout':'Готовлю макет…', 'export_layout':'Экспортирую макет…',
-                    'smooth':'Сглаживаю общие границы…', 'checkpoint':'Создаю контрольное сохранение…', 'seams':'Проверяю стыки и покрытие участка…'}[kind])
+        if kind=='autosave_workspace':
+            self.notify(busy=True,backgroundAutosave=True,autosaveStatus='Создаю копию восстановления…',
+                        autosaveError='')
+            return True
+        labels = {'import':'Добавляю листы и совмещаю координаты…', 'open':'Открываю проект участка…',
+                  'rebuild':'Собираю общий результат…', 'prepare':'Готовлю палитру листа…',
+                  'prepare_batch':'Подбираю палитры листов…', 'recognise':'Оцифровываю лист…',
+                  'recognise_all':'Оцифровываю листы по очереди…', 'save':'Сохраняю проект участка…',
+                  'export_workspace':'Сохраняю слои GeoPackage…', 'detect_lines':'Бета-поиск линейных объектов…',
+                  'layout':'Готовлю макет…', 'export_layout':'Экспортирую макет…',
+                  'smooth':'Сглаживаю общие границы…', 'checkpoint':'Создаю контрольное сохранение…',
+                  'seams':'Проверяю стыки и покрытие участка…', 'topology':'Ищу щели и наложения…'}
+        self.notify(busy=True,error=False,qualityBusy=quality,qualityCancelPending=False,qualityProgress=0,status=labels[kind])
         return True
 
     def _install(self, output, fit=False):
@@ -405,7 +550,8 @@ class WorkspaceBackend(Backend):
             self.set_result(result)
             self.refresh_area()
             self.notify(width=canvas.rgb.shape[1], height=canvas.rgb.shape[0], rasterUrl=self.url('raster.png'),
-                        filename=' · '.join(s.name for s in document.sheets), metadata=f'EPSG:3857 · {len(document.sheets)} листов · геодезические измерения',
+                        filename=document.sheets[0].name if len(document.sheets)==1 else f'Новый проект · {sheet_count_label(len(document.sheets))}', metadata=f'EPSG:3857 · {sheet_count_label(len(document.sheets))} · геодезические измерения',
+                        sheetCountLabel=sheet_count_label(len(document.sheets)),
                         layerSettings=dict(self.view), hintUrl='', hintCount=0, proposalReady=False)
             self.publish_document()
             if fit:
@@ -429,9 +575,15 @@ class WorkspaceBackend(Backend):
             if self.data['qualityBusy'] and (Path(self.temp.name)/'quality-cancel').exists():
                 raise Cancelled('Расчёт остановлен. Прежние данные сохранены.')
             if kind in ('import', 'open', 'rebuild'):
-                self.clear_auto_preview()
+                if kind in ('import', 'open') or self.auto_preview is None:
+                    self.clear_auto_preview()
+                else:
+                    self.notify(autoStale=True)
+                self.palette_raster = None
                 self.reset_quality()
                 self._install(output, fit=kind in ('import', 'open'))
+                self.restore_batch()
+
                 if kind == 'open':
                     recovering = getattr(self, 'is_recovery', False)
                     self.project_path = self.document.source_project if recovering else self.load_target
@@ -444,7 +596,8 @@ class WorkspaceBackend(Backend):
                     self.autosaved_revision = self.edit_revision
                     if recovering:
                         self.autosaved_revision=self.edit_revision-1
-                    self.notify(projectPath=self.project_path, projectName=Path(self.project_path).name if self.project_path else 'Восстановленный проект', dirty=recovering,
+                    self.notify(tutorialActive=False, tutorialExported=False,
+                                projectPath=self.project_path, projectName=Path(self.project_path).stem if self.project_path else 'Восстановленный проект', dirty=recovering,
                                 canUndo=False, canRedo=False, autosaveStatus='Проект открыт')
                     if self.project_path:
                         self.remember_recent(self.project_path)
@@ -456,17 +609,25 @@ class WorkspaceBackend(Backend):
                 if kind=='rebuild' and self.rebuild_selected_ids:
                     ids=set(self.rebuild_selected_ids);self.rebuild_selected_ids=[]
                     self.set_edit_selection([i for i,f in enumerate(self.result.features) if f['properties']['object_id'] in ids and self.feature_visible(f)])
+            elif kind == 'prepare_batch':
+                self.batch_recipes = output
+                self.batch_confirmed.clear()
+                self.save_batch_palettes()
+                self.publish_batch()
+                self.notify(status='Палитры готовы. Проверьте нужные листы или подтвердите все.')
+                QTimer.singleShot(0, self.batchPalettesPrepared.emit)
             elif kind == 'prepare':
                 self.base_palette = output['palette']
                 self.quality_original = copy.deepcopy(self.base_palette)
                 self.quality_groups = list(range(1, len(self.base_palette)+1))
                 self.palette_labels = np.load(Path(self.temp.name)/'palette-labels.npy', allow_pickle=False)
                 sheet = self.document.sheet()
-                if sheet.recipe:
+                recipe = self.batch_recipes.get(sheet.id, {}) if self.data['paletteBatch'] else sheet.recipe
+                if recipe:
                     from .palette import split_labels
-                    self.palette_samples=copy.deepcopy(sheet.recipe.get('samples',[]))
-                    self.quality_groups=list(sheet.recipe.get('groups',self.quality_groups))
-                    self.quality_original=copy.deepcopy(sheet.recipe.get('palette',self.base_palette))
+                    self.palette_samples=copy.deepcopy(recipe.get('samples',[]))
+                    self.quality_groups=list(recipe.get('groups',self.quality_groups))
+                    self.quality_original=copy.deepcopy(recipe.get('palette',self.base_palette))
                     if self.palette_samples:
                         self.sample_lab=np.load(Path(self.temp.name)/'palette-lab.npy',allow_pickle=False)
                         for sample in self.palette_samples:
@@ -474,18 +635,23 @@ class WorkspaceBackend(Backend):
                 self.revision += 1
                 self.update_palette()
                 self.notify(qualityReady=True, paletteInputUrl=self.url('palette-source.png'),
-                            paletteWidth=sheet.raster.rgb.shape[1], paletteHeight=sheet.raster.rgb.shape[0],
-                            qualityNote=f"{sheet.name} · полный лист · {output['source_note']}",
-                            qualityEvidenceUrl=self.url('quality-evidence.png'), status='Полный лист подготовлен; KML применяется к общему результату.')
+                            paletteWidth=(self.palette_raster or sheet.raster).rgb.shape[1], paletteHeight=(self.palette_raster or sheet.raster).rgb.shape[0],
+                            qualityNote=f"{sheet.name} · {output['source_note']}",
+                            qualityEvidenceUrl=self.url('quality-evidence.png'), status='Палитра листа готова.')
                 QTimer.singleShot(0, self.palettePrepared.emit)
             elif kind in ('recognise','recognise_all'):
+                from shutil import copyfile
+                copyfile(Path(self.temp.name)/'auto-preview.png', Path(self.temp.name)/'workspace-preview.png')
                 self.pending_document, canvas, self.auto_preview, info = output
                 self.auto_revision = self.edit_revision
                 self.review_sites, self.review_index = info['sites'], -1
                 self.revision += 1
-                self.notify(autoReady=True, autoPreviewUrl=self.url('auto-preview.png'), reviewCount=len(self.review_sites),
+                self.notify(autoReady=True, autoStale=False, autoPreviewUrl=self.url('workspace-preview.png'), reviewCount=len(self.review_sites),
                             autoSummary=f'Результат участка: {len(self.auto_preview.features)} полигонов',
-                            status='Предпросмотр листа в общем проекте. Примените результат после проверки.')
+                            status='Предпросмотр готов. Примените результат после проверки.')
+                if kind == 'recognise_all' and self.batch_apply:
+                    QTimer.singleShot(0, self.acceptAuto)
+                self.batch_apply = False
             elif kind in ('save', 'autosave_workspace'):
                 self.autosaved_revision = self.edit_revision
                 self.view_dirty = False
@@ -493,12 +659,11 @@ class WorkspaceBackend(Backend):
                     self.project_path = self.save_target
                     self.remove_active_recovery(include_restored=True)
                     self.remember_recent(self.project_path)
-                    self.notify(dirty=False, projectPath=self.project_path, projectName=Path(self.project_path).name,
+                    self.notify(dirty=False, projectPath=self.project_path, projectName=Path(self.project_path).stem,
                                 autosaveStatus='Проект сохранён', status='Проект участка сохранён.')
                     QTimer.singleShot(0, self.projectSaved.emit)
                 else:
-                    self.notify(autosaveStatus='Копия восстановления · '+datetime.now().strftime('%H:%M'),
-                                status=getattr(self,'autosave_previous_status','Готово.'))
+                    self.notify(autosaveStatus='Копия восстановления · '+datetime.now().strftime('%H:%M'))
             elif kind == 'detect_lines':
                 self.line_preview = output
                 self.notify(linePreviewCount=len(output), status=f'Найдено линий: {len(output)}. Проверьте предложения перед применением.')
@@ -508,7 +673,14 @@ class WorkspaceBackend(Backend):
                 output,info=output
                 self.edit_preview=output if info['changed'] else None
                 self.geometry_operation='smooth';self.geometry_primary_id=None
-                message=(f"Изменено полигонов: {info['changed']}. Смещение до {info['max_shift_pixels']:.2f} пикселя исходника. Общие границы и покрытие сохранены." if info['changed'] else 'В выбранной области нет границ, которые можно безопасно сгладить с этой силой.')
+                if info['changed']:
+                    message=(f"Сглажено участков: {info['arcs']} · полигонов: {info['changed']}. "
+                             f"Смещение до {info['max_shift_working']:.2f} px карты. "
+                             f"Вершины: {info['vertices_before']} → {info['vertices_after']}.")
+                elif not info['eligible']:
+                    message='В выбранной области нет общих границ со ступеньками для сглаживания.'
+                else:
+                    message='На этой силе границы остались прежними. Увеличьте силу или выберите «Плавное».'
                 if info['limited']:message+=' Сила ограничена проверкой геометрии.'
                 self.notify(smoothInfo=message,geometryReady=bool(info['changed']),geometryPreviewVisible=True,
                     editPreviewUrl=self.url('edit-preview.png') if info['changed'] else '',editSelectionUrl='',status=message)
@@ -519,22 +691,109 @@ class WorkspaceBackend(Backend):
             elif kind == 'checkpoint':
                 self.refresh_checkpoints()
                 self.notify(status='Контрольное сохранение создано.')
-            elif kind == 'seams':
+            elif kind in ('seams','topology'):
                 self.review_sites, self.review_index = output, -1
-                self.notify(reviewCount=len(output), status=f'Участков для проверки: {len(output)}.')
+                self.review_started = None
+                self.seam_revision = self.edit_revision
+                self.notify(reviewCount=len(output), reviewPosition=0, reviewSeam=False, reviewCoverage='',
+                            reviewMarker={},reviewText='',reviewDecision='',reviewActive=False,
+                            status=f'Участков для проверки: {len(output)}.' if output else 'Проверка завершена. Замечаний нет.')
+                if output:
+                    QTimer.singleShot(0,self,lambda:self.workspacePanelRequested.emit('review'))
             else:
                 self.notify(status=f'Сохранено: {output}')
+                if self.data['tutorialActive'] and kind in ('export_workspace', 'export_layout'):
+                    self.notify(tutorialExported=True)
         except Cancelled as exc:
+            self.batch_apply=False
             self.matching_apply=False
             self.rebuild_note=''
             self.notify(status=str(exc), error=False)
         except Exception as exc:
             self.matching_apply=False
             self.rebuild_note=''
-            self.notify(status=str(exc), error=True)
+            if kind=='autosave_workspace':
+                self.notify(autosaveStatus='Копия восстановления не создана',autosaveError=str(exc))
+            else:
+                self.notify(status=str(exc), error=True)
         finally:
-            self.notify(busy=False, qualityBusy=False, qualityCancelPending=False)
+            self.notify(busy=False, qualityBusy=False, qualityCancelPending=False,backgroundAutosave=False)
         super().poll()
+
+    @Slot()
+    def closeProject(self):
+        if self.data['busy']:
+            return
+        self.discardRecovery()
+        self.endGroupMatching()
+        self.clear_auto_preview()
+        self.reset_quality()
+        self.batch_mode = ''
+        self.batch_scope = 'clip'
+        self.batch_signature = None
+        self.batch_recipes.clear()
+        self.batch_confirmed.clear()
+        self.palette_raster = None
+        self.document = Document()
+        self.project_path = ''
+        self.raster = None
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.detail_pending = self.detail_running = self.detail_key = None
+        self.detail_tiles.reset(self.document, None)
+        self.reset_basemap()
+        self.last_view = None
+        self.pending_areas = []
+        self.line_preview = None
+        self.view_dirty = False
+        self.review_log.clear()
+        self._installing = True
+        try:
+            self.set_result(None)
+        finally:
+            self._installing = False
+        self.publish_batch()
+        self.notify(tutorialActive=False, tutorialExported=False,
+                    rasterUrl='', areaName='', areaUrl='', areaOptions=[], linesUrl='', lineCount=0,
+                    lineTypes=[], lineMode=False, lineDraft=[], lineSelected=[], lineSelection={}, linePreviewCount=0,
+                    lineSelectionPaths=[], lineFields=[], projectPath='', projectName='', filename='',
+                    sheets=[], activeSheet='', projectClasses=[], classMappings=[], summary={}, sheetCountLabel='0 листов',
+                    detailUrl='', detailTiles=[], detailLabels=[], width=1, height=1, metadata='',
+                    dirty=False, canUndo=False, canRedo=False, autosaveStatus='', error=False, reviewLogged=0,
+                    status='Новый проект. Добавьте листы карты или контур KML.')
+
+    @Slot()
+    def startTutorial(self):
+        if self.data['busy'] or self.document.sheets or self.document.areas:
+            return
+        self.notify(tutorialActive=True, tutorialExported=False)
+
+    @Slot()
+    def endTutorial(self):
+        self.notify(tutorialActive=False, tutorialExported=False)
+
+    @Slot()
+    def addTutorialSheets(self):
+        if not self.data['tutorialActive'] or self.data['busy'] or self.document.sheets:
+            return
+        self.record_undo(None)
+        self.task('import', import_tutorial_sheets, self.document.clone(), self.temp.name)
+
+    @Slot()
+    def addTutorialArea(self):
+        if not self.data['tutorialActive'] or not self.document.sheets or self.document.area is not None:
+            return
+        self.loadArea(QUrl.fromLocalFile(str(Path(self.temp.name)/'tutorial-sources'/'Учебный участок.kml')))
+
+    @Slot(str, result='QVariantMap')
+    def focusTutorialPlace(self, place):
+        from .tutorial import PLACES, world_point
+
+        if not self.data['tutorialActive'] or self.data['busy'] or self.raster is None or place not in PLACES:
+            return {}
+        x, y = (~self.raster.transform) @ world_point(*PLACES[place])
+        self.focusPolygon.emit(x-128, y-90, x+128, y+90)
+        return dict(x=x, y=y)
 
     @Slot(QUrl)
     def openFile(self, url):
@@ -557,6 +816,8 @@ class WorkspaceBackend(Backend):
         paths = [u.toLocalFile() if isinstance(u, QUrl) else QUrl(str(u)).toLocalFile() or str(u) for u in urls]
         if not paths:
             return
+        if self.data['tutorialActive']:
+            self.endTutorial()
         self.record_undo(None)
         self.task('import', import_sheets, self.document.clone(), paths, self.temp.name)
 
@@ -566,7 +827,7 @@ class WorkspaceBackend(Backend):
             return
         self.document.active_sheet = identity
         self.reset_quality()
-        self.clear_auto_preview()
+        self.palette_raster = None
         self.publish_document()
         self.notify(status=f'Активный лист: {self.document.sheet().name}. Подготовка использует весь лист.')
 
@@ -660,14 +921,135 @@ class WorkspaceBackend(Backend):
         self.notify(areaName=self.document.areas[self.document.active_area]['name'] if self.document.area is not None else '',
                     areaUrl=self.url('area.png') if self.document.area is not None else '', areaDraftUrl='', areaDraftRasterUrl='', areaOptions=[])
 
+    def clear_auto_preview(self):
+        super().clear_auto_preview()
+        self.pending_document = None
+        if hasattr(self, 'data'):
+            self.notify(autoStale=False)
+
+    def scope_signature(self, scope):
+        area=self.document.area if scope=='clip' else None
+        return dict(area=area.wkb_hex if area is not None else '',
+                    sheets={sheet.id:sheet.raster.area.wkb_hex if sheet.raster.area is not None else ''
+                            for sheet in self.document.sheets})
+
+    def restore_batch(self):
+        saved = self.document.settings.get('batch_palettes', {})
+        if not isinstance(saved,dict):
+            saved = {}
+        scope = saved.get('scope', 'clip')
+        signature = self.scope_signature(scope)
+        if saved.get('signature') == signature and saved.get('mode') in ('review','manual'):
+            self.batch_mode = saved['mode']
+            self.batch_scope = scope
+            self.batch_signature = signature
+            self.batch_recipes = copy.deepcopy(saved.get('recipes', {}))
+            self.batch_confirmed = set(saved.get('confirmed', []))
+        elif self.batch_signature != self.scope_signature(self.batch_scope):
+            self.batch_mode = ''
+            self.batch_signature = None
+            self.batch_recipes.clear()
+            self.batch_confirmed.clear()
+        self.publish_batch()
+
+    def save_batch_palettes(self):
+        self.document.settings['batch_palettes'] = dict(mode=self.batch_mode,scope=self.batch_scope,
+            signature=self.batch_signature,recipes=copy.deepcopy(self.batch_recipes),confirmed=sorted(self.batch_confirmed))
+        self.view_dirty = True
+        self.notify(dirty=True)
+
+    def publish_batch(self):
+        rows = [dict(id=sheet.id, name=sheet.name, confirmed=sheet.id in self.batch_confirmed,
+                     prepared=sheet.id in self.batch_recipes,
+                     swatches=[value.get('color', '') for value in self.batch_recipes.get(sheet.id, {}).get('palette', [])][:10])
+                for sheet in self.document.sheets
+                if self.batch_mode == 'manual' or sheet.id in self.batch_recipes]
+        self.notify(batchMode=self.batch_mode, batchScope=self.batch_scope, batchPalettes=rows)
+
+    @Slot(str,str)
+    def startDigitising(self, mode, scope):
+        if self.data['busy'] or self.polygon_locked() or not self.document.sheets:
+            return
+        if mode not in ('auto', 'review', 'manual') or scope not in ('clip', 'full'):
+            return
+        if scope == 'clip' and self.document.area is None:
+            self.notify(status='Выберите участок KML или переключитесь на полные листы.', error=True)
+            return
+        signature=self.scope_signature(scope)
+        if mode != self.batch_mode or scope != self.batch_scope or signature != self.batch_signature:
+            self.batch_recipes.clear()
+            self.batch_confirmed.clear()
+        self.batch_mode, self.batch_scope, self.batch_signature = mode, scope, signature
+        self.publish_batch()
+        if mode == 'auto':
+            self.run_batch(None, apply=True)
+        elif mode == 'review' and not self.batch_recipes:
+            self.task('prepare_batch', prepare_batch, self.document.clone(), scope, self.temp.name, quality=True)
+        else:
+            self.batchPalettesPrepared.emit()
+
+    def run_batch(self, recipes, apply=False):
+        self.batch_apply = apply
+        self.auto_revision = self.edit_revision
+        self.task('recognise_all', recognise_all, self.document.clone(), self.temp.name,
+                  self.batch_scope, recipes, True, quality=True)
+
+    @Slot(str)
+    def openBatchPalette(self, identity):
+        if self.data['busy'] or self.document.sheet(identity) is None:
+            return
+        from .digitising_scope import sheet_scope
+        sheet = self.document.sheet(identity)
+        raster, _, _ = sheet_scope(sheet, self.document.area if self.batch_scope == 'clip' else None)
+        if raster is None:
+            self.notify(status='Этот лист находится вне выбранной обрезки.', error=True)
+            return
+        self.document.active_sheet = identity
+        self.publish_document()
+        self.prepare_palette(raster, batch=True)
+
+    @Slot()
+    def confirmBatchPalette(self):
+        if self.data['busy'] or not self.data['paletteBatch'] or not any(self.quality_groups):
+            return
+        identity = self.document.active_sheet
+        self.batch_recipes[identity] = dict(palette=copy.deepcopy(self.quality_original),
+                                           groups=list(self.quality_groups),
+                                           samples=copy.deepcopy(self.palette_samples))
+        self.batch_confirmed.add(identity)
+        self.save_batch_palettes()
+        self.publish_batch()
+        self.batchPalettesPrepared.emit()
+
+    @Slot()
+    def showBatchPalettes(self):
+        self.batchPalettesPrepared.emit()
+
+    @Slot()
+    def confirmBatch(self):
+        if self.data['busy'] or self.polygon_locked():
+            return
+        recipes = {key: value for key, value in self.batch_recipes.items()
+                   if self.batch_mode == 'review' or key in self.batch_confirmed}
+        if recipes:
+            self.batch_confirmed.update(recipes)
+            self.save_batch_palettes()
+            self.publish_batch()
+            self.run_batch(recipes)
+
+    def prepare_palette(self, raster, batch=False):
+        self.reset_quality()
+        self.palette_raster = raster
+        self.notify(paletteBatch=batch,error=False)
+        self.quality_token = uuid.uuid4().hex
+        detail = (raster, 'Палитра выбранной обрезки') if batch and self.batch_scope == 'clip' else None
+        self.task('prepare', prepare_sheet, raster, self.quality_token, self.temp.name, detail, quality=True)
+
     @Slot()
     def prepareQuality(self):
         if self.document.sheet() is None or self.data['busy']:
             return
-        self.clear_auto_preview()
-        self.reset_quality()
-        self.quality_token = uuid.uuid4().hex
-        self.task('prepare', prepare_sheet, self.document.sheet().raster, self.quality_token, self.temp.name, quality=True)
+        self.prepare_palette(self.document.sheet().raster)
 
     @Slot(float, float, float, float)
     def setSheetFrame(self, x0, y0, x1, y1):
@@ -677,7 +1059,8 @@ class WorkspaceBackend(Backend):
             from .region import set_area
             doc = self.document.clone()
             sheet = doc.sheet()
-            geometry = transform_geometry(box(x0, y0, x1, y1), sheet.raster.transform)
+            reference = self.palette_raster or sheet.raster
+            geometry = transform_geometry(box(x0, y0, x1, y1), reference.transform)
             sheet.raster = set_area(sheet.raster, geometry, 'Рамка листа')
             self.record_undo(None)
             self.reset_quality()
@@ -703,7 +1086,7 @@ class WorkspaceBackend(Backend):
     def palette_source(self):
         previous = self.raster
         if self.document.sheet() is not None:
-            self.raster = self.document.sheet().raster
+            self.raster = self.palette_raster or self.document.sheet().raster
         try:
             yield
         finally:
@@ -750,7 +1133,10 @@ class WorkspaceBackend(Backend):
         if self.pending_document is None:
             super().acceptAuto()
             return
-        if self.data['busy'] or self.auto_preview is None or self.auto_revision != self.edit_revision:
+        if self.data['busy'] or self.auto_preview is None:
+            return
+        if self.data['autoStale'] or self.auto_revision != self.edit_revision:
+            self.notify(status='Предпросмотр устарел после изменения проекта. Запустите обработку снова.', error=True)
             return
         self.record_undo(None)
         document, result = self.pending_document, self.auto_preview
@@ -760,7 +1146,18 @@ class WorkspaceBackend(Backend):
         preview_overlay(document, result, Path(self.temp.name)/'overlay.png', Path(self.temp.name)/'lines.png')
         self.auto_preview = None
         self._install((document, result.raster, result))
-        self.notify(autoReady=False, autoPreviewUrl='', status='Результат листа применён. Можно сопоставить группы соседних листов.')
+        self.notify(autoReady=False, autoStale=False, autoPreviewUrl='', status='Оцифровка применена. Можно сопоставить группы листов.')
+
+    def install_geometry_overlay(self):
+        # set_result draws the authoritative styled overlay from the edited labels.
+        pass
+
+    def notify(self, **changes):
+        if 'lineDraft' in changes:
+            changes['lineContinuing'] = self.line_continue is not None
+        if 'autosaveStatus' in changes:
+            changes.setdefault('autosaveError','')
+        super().notify(**changes)
 
     def set_result(self, output):
         from .topology import clean_result_interiors
@@ -773,7 +1170,8 @@ class WorkspaceBackend(Backend):
                 index = len(self.document.classes)
                 self.document.classes.append(dict(id=index+1, name=f'Класс {index+1}',
                     style=validate_style(dict(fill='#%02x%02x%02x' % tuple(output.colors[index])))))
-            preview_overlay(self.document, output, Path(self.temp.name)/'overlay.png', Path(self.temp.name)/'lines.png')
+            preview_overlay(self.document, output, Path(self.temp.name)/'overlay.png', Path(self.temp.name)/'lines.png',
+                            labels_ready=True)
         super().set_result(output)
         self.notify(polygonEpoch=self.polygon_epoch)
         if self.document.sheets and output is not None:
@@ -810,129 +1208,497 @@ class WorkspaceBackend(Backend):
         if result is not self.result and result is not None:
             old={f['properties']['object_id']:f['geometry'] for f in self.result.features} if self.result else {}
             selected=[f['properties']['object_id'] for f in result.features if f['properties']['object_id'] not in old or not f['geometry'].equals_exact(old[f['properties']['object_id']],0)]
-        key=(id(result),self.polygon_epoch,tuple(selected),x,y,width,height,zoom,id(self.edge_drag))
-        if key==self.polygon_view_key:return
-        from .display import polygon_paths
+        active_drag = (self.edge_drag or (self.display_drag if self.data['busy'] else None)) if result is self.result else None
+        checked = self.connection_plan if active_drag is not None else None
+        replaced = checked[1].get('replaced_outlines') if checked else None
         doc=self.pending_document if show_auto and self.pending_document is not None else self.document
+        bounds = x,y,width,height
+        base_key = id(result),id(doc),self.polygon_epoch,tuple(selected),bounds,zoom
+        key = base_key,id(active_drag),id(replaced)
+        if key==self.polygon_view_key:
+            return
+        from .display import polygon_paths
         cut_key=(id(result),id(doc),self.polygon_epoch)
         if getattr(self,'polygon_cut_key',None)!=cut_key:
             from .sheet_seams import technical_boundaries
             self.polygon_cuts=technical_boundaries(doc,result)
             self.polygon_cut_key=cut_key
-        paths=polygon_paths(result,doc,(x,y,width,height),zoom,selected,self.edge_drag,self.tree if result is self.result else None,self.polygon_cuts)
+        tree = self.tree if result is self.result else None
+        if getattr(self,'polygon_base_view_key',None)!=base_key:
+            self.polygon_base_paths = polygon_paths(result,doc,bounds,zoom,selected,tree=tree,cuts=self.polygon_cuts)
+            self.polygon_base_view_key = base_key
+        paths = self.polygon_base_paths
+        if active_drag is not None:
+            affected = set(replaced) if replaced is not None else {index for index,_ in active_drag.owners}
+            replacement = polygon_paths(result,doc,bounds,zoom,selected,active_drag,tree,self.polygon_cuts,
+                                        replaced=replaced,indices=affected) if affected else []
+            paths = [row for row in paths if row['featureIndex'] not in affected] + replacement
         self.polygon_view_key=key
         self.notify(polygonPaths=paths)
 
+    def edit_index(self):
+        if self.edge_index is None:
+            from .boundary_drag import EdgeIndex
+            self.edge_index = EdgeIndex(self.result)
+        return self.edge_index
+
+    def blocked_features(self):
+        hidden = tuple(self.data.get('hiddenClassIds', []))
+        key = (id(self.result), hidden)
+        if getattr(self,'blocked_key',None)!=key:
+            hidden_set = set(hidden)
+            self.blocked_nodes = {index for index, feature in enumerate(self.result.features)
+                                  if feature['properties']['class_id'] in hidden_set}
+            self.blocked_key = key
+        return self.blocked_nodes
+
+    @Slot(str,int)
+    def setSnapOptions(self, kind, radius):
+        if kind in ('both','vertex','edge') and 2<=radius<=32:
+            self.notify(snapType=kind,snapRadius=radius)
+
+    @Slot(bool)
+    def setSnapIntersections(self, enabled):
+        self.notify(snapIntersections=enabled)
+
+    @Slot(bool)
+    def setFloatingActions(self, enabled):
+        self.settings.setValue('editor/floatingActions', enabled)
+        self.notify(floatingActions=enabled)
+
+    @Slot()
+    def discardGeometryPreview(self):
+        if self.data['busy'] or not self.data['geometryReady']:
+            return
+        self.invalidate_edit_preview()
+        self.notify(status='Предпросмотр отменён.',error=False)
+
+    @Slot(float,float,float,str,result='QVariantMap')
+    def snapEditPoint(self, x, y, tolerance, kind):
+        if self.result is None or self.data['busy'] or self.data['polygonsLocked']:
+            return {}
+        from .local_topology import snap_point
+        return snap_point(self.edit_index(),x,y,tolerance,kind,self.blocked_features(),
+                          kind!='vertex' and self.data['snapIntersections'])
+
+    @Slot(float,float,result=bool)
+    def pickDrawGroup(self, x,y):
+        if not self.tree or self.data['busy']:
+            return False
+        for index in self.tree.query(Point(self.world(x,y)), predicate='intersects'):
+            feature = self.result.features[index]
+            if self.feature_visible(feature):
+                self.setDrawGroup(feature['properties']['class_id'])
+                return True
+        return False
+
+    @Slot(str)
+    def setVertexMode(self, mode):
+        if mode not in ('drag','erase','select') or self.data['busy'] or mode==self.data['vertexMode']:
+            return
+        self.cancelEdgeDrag()
+        self.clearVertexMarks()
+        self.notify(vertexMode=mode)
+
+    @Slot()
+    def clearVertexMarks(self):
+        self.brush_marks = None
+        self.vertex_marks.clear()
+        if self.data.get('vertexMarks'):
+            self.notify(vertexMarks=[])
+
+    def can_edit_vertices(self):
+        return (self.result is not None and not self.data['busy'] and not self.polygon_locked()
+                and not self.auto_overlay_active() and not self.data.get('geometryReady'))
+
+    @Slot(result=bool)
+    def beginVertexBrush(self):
+        if not self.can_edit_vertices():
+            return False
+        self.brush_marks = self.vertex_marks.copy()
+        return True
+
+    @Slot(bool)
+    def finishVertexBrush(self, keep):
+        previous = getattr(self, 'brush_marks', None)
+        self.brush_marks = None
+        if not keep and previous is not None:
+            self.vertex_marks = previous
+            self.notify(vertexMarks=list(previous.values()))
+
+    @Slot(float,float,float,result='QVariantMap')
+    def beginMarkedVertexDrag(self, x, y, tolerance):
+        if not self.can_edit_vertices() or not self.vertex_marks:
+            return {}
+        point = self.snapEditPoint(x,y,tolerance,'vertex')
+        if not point or (round(point['x'],7),round(point['y'],7)) not in self.vertex_marks:
+            return {}
+        self.clearBoundaryConnection()
+        from .local_topology import VertexSelection
+        points = [(p['x'],p['y']) for p in self.vertex_marks.values()]
+        try:
+            self.edge_drag = VertexSelection(self.result, points, self.connection_context())
+        except ValueError as exc:
+            self.notify(status=str(exc),error=True)
+            return dict(point=point, paths=[])
+        self.connection_tolerance = tolerance
+        return dict(point=point, paths=self.edge_drag.guide())
+
+    @Slot(float,float,float,bool)
+    def markVertexPoints(self, x,y,radius,toggle):
+        if not self.can_edit_vertices():
+            return
+        from .local_topology import indexed_nodes
+        if toggle:
+            node = self.snapEditPoint(x,y,radius,'vertex')
+            nodes = [node] if node else []
+        else:
+            nodes = indexed_nodes(self.edit_index(),Point(x,y).buffer(radius),self.blocked_features())
+        self.store_vertex_marks(nodes,toggle)
+
+    @Slot(float,float,float)
+    def unmarkVertex(self,x,y,radius):
+        if not self.can_edit_vertices() or self.data['vertexMode']!='erase' or not self.vertex_marks:
+            return
+        key = min(self.vertex_marks,key=lambda point:math.hypot(point[0]-x,point[1]-y))
+        if math.hypot(key[0]-x,key[1]-y)<=radius:
+            del self.vertex_marks[key]
+            self.notify(vertexMarks=list(self.vertex_marks.values()))
+
+    @Slot(float,float,float,float,float)
+    def markVertexStroke(self,x0,y0,x1,y1,radius):
+        if not self.can_edit_vertices():
+            return
+        from .local_topology import indexed_nodes
+        brush=LineString(((x0,y0),(x1,y1))).buffer(radius)
+        self.store_vertex_marks(indexed_nodes(self.edit_index(),brush,self.blocked_features()))
+
+    def store_vertex_marks(self,nodes,toggle=False):
+        changed=False
+        for point in nodes:
+            key = round(point['x'],7),round(point['y'],7)
+            if toggle and key in self.vertex_marks:
+                self.vertex_marks.pop(key)
+                changed=True
+            elif key not in self.vertex_marks:
+                self.vertex_marks[key] = dict(x=point['x'],y=point['y'])
+                changed=True
+        if changed:
+            self.notify(vertexMarks=list(self.vertex_marks.values()))
+
+    @Slot(str)
+    def lassoVertices(self, encoded):
+        if not self.can_edit_vertices():
+            return
+        from shapely import make_valid
+        from shapely.geometry import Polygon
+        from .local_topology import indexed_nodes
+        try:
+            points = np.asarray(json.loads(encoded), dtype=float)
+        except (ValueError,TypeError):
+            return
+        if points.ndim!=2 or points.shape[1]!=2 or not 3<=len(points)<=4096 or not np.isfinite(points).all():
+            return
+        region = make_valid(Polygon(points))
+        if region.area>0:
+            self.store_vertex_marks(indexed_nodes(self.edit_index(),region,self.blocked_features()))
+
+    @Slot()
+    def eraseMarkedVertices(self):
+        if not self.vertex_marks or not self.can_edit_vertices() or self.data['vertexMode']!='erase':
+            return
+        from .app import edit_job
+        points = [(p['x'],p['y']) for p in self.vertex_marks.values()]
+        self.geometry_operation = 'erase_vertices'
+        self.geometry_primary_id = None
+        self.start('drag',edit_job,self.result,list(self.blocked_features()),'erase_vertices',
+                   (points,0.,0.),self.temp.name,self.raster)
+
+    def polygon_at(self, x, y):
+        if self.tree is None or self.data['busy'] or not np.isfinite((x,y)).all():
+            return None
+        matches = self.tree.query(Point(self.world(x,y)), predicate='intersects')
+        visible = [int(i) for i in matches if self.feature_visible(self.result.features[i])]
+        if visible:
+            return min(visible,key=lambda i:(self.result.features[i]['geometry'].area,i))
+        return None
+
+    @Slot(float,float,result=bool)
+    def inspectPolygon(self, x, y):
+        index = self.polygon_at(x,y)
+        if index is None:
+            return False
+        self.selected = index
+        self.edit_selected = []
+        self.refresh_selection()
+        self.notify(status='',error=False)
+        return True
+
+    @Slot(float,float,result='QVariantMap')
+    def samplePolygonAttributes(self, x, y):
+        if self.polygon_locked() or self.auto_overlay_active() or self.data['geometryReady']:
+            return {}
+        index = self.polygon_at(x,y)
+        if index is None:
+            return {}
+        from .table import display, editable_fields, empty
+        values = self.result.features[index]['properties']
+        fields = [dict(key=f['key'],label=f['label'],value=values[f['key']],display=display(values[f['key']]))
+                  for f in editable_fields(self.result) if not empty(values.get(f['key']))]
+        if not fields:
+            self.notify(status='В этом полигоне нет заполненных полей для копирования.',error=False)
+            return {}
+        self.inspectPolygon(x,y)
+        return dict(id=values['object_id'],fields=fields)
+
+    @Slot(float,float,int,str,bool,result=bool)
+    def paintPolygonAttributes(self, x, y, source, encoded, only_empty):
+        if self.polygon_locked() or self.auto_overlay_active() or self.data['geometryReady']:
+            return False
+        index = self.polygon_at(x,y)
+        if index is None:
+            return False
+        identity = self.result.features[index]['properties']['object_id']
+        if identity==source:
+            self.notify(status='Укажите другой полигон, чтобы перенести поля образца.',error=False)
+            return False
+        try:
+            patch = json.loads(encoded)
+            if not isinstance(patch,dict) or not patch:
+                raise ValueError('Выберите поля для переноса.')
+            changes = self.plan_attribute_patch({identity},patch,only_empty)
+        except (ValueError,TypeError) as exc:
+            self.notify(status=str(exc),error=True)
+            return False
+        if not changes:
+            self.notify(status=f'Полигон № {identity} уже заполнен или значения совпадают.',error=False)
+            return False
+        self.pending_bulk = self.edit_revision,changes
+        self.applyBulk()
+        self.notify(status=f'Поля перенесены в полигон № {identity}.',error=False)
+        return True
+
+    @Slot()
+    def closeCut(self):
+        if len(self.edit_points)<3 or self.edit_tool!=1 or self.data['busy'] or self.polygon_locked():
+            return
+        self.finish_cut(self.edit_points+[self.edit_points[0]],True)
+
+    @Slot(int,float,float,bool)
+    def changeDraftPoint(self,index,x,y,remove):
+        if not self.polygon_locked():
+            super().changeDraftPoint(index,x,y,remove)
+
+    @Slot(float,float,float)
+    def cutClick(self,x,y,tolerance):
+        if self.result is None or not self.result.features or self.data['busy'] or self.polygon_locked():
+            return
+        snap = self.snapEditPoint(x,y,tolerance,self.data['snapType'])
+        if not self.edit_points and not snap:
+            # An internal loop can also be finished by snapping back to its start.
+            self.notify(status='Начните на границе или замкните петлю в начальной точке.',error=False)
+        closing = len(self.edit_points)>2 and math.hypot(self.edit_points[0][0]-x,self.edit_points[0][1]-y)<=tolerance
+        if closing:
+            x,y = self.edit_points[0]
+        elif snap:
+            x,y = snap['x'],snap['y']
+        before = len(self.edit_points)
+        self.addEditPoint(x,y)
+        if len(self.edit_points)>before and len(self.edit_points)>=2 and (closing or snap):
+            self.finishCut(True)
+
+    @Slot(bool)
+    def finishCut(self, apply):
+        if len(self.edit_points)<2 or self.result is None or self.data['busy'] or self.polygon_locked():
+            return
+        self.finish_cut(list(self.edit_points),apply)
+
+    def finish_cut(self, points, apply):
+        from .app import edit_job
+        self.geometry_operation = 'cut'
+        self.geometry_primary_id = None
+        self.start('drag' if apply else 'geometry',edit_job,self.result,list(self.blocked_features()),
+                   'cut',points,self.temp.name,self.raster)
+
+    @Slot(str)
+    def previewAndApply(self, operation):
+        if self.data['geometryReady']:
+            self.acceptGeometry()
+        elif operation=='cut':
+            self.finishCut(True)
+        elif operation=='draw' and len(self.edit_points)>=3 and not self.polygon_locked():
+            from .app import edit_job
+            self.geometry_operation='draw'
+            self.geometry_primary_id=None
+            self.start('drag',edit_job,self.result,[],'draw',list(self.edit_points),
+                       self.temp.name,self.raster,self.data.get('drawClassId'))
+        elif operation=='merge':
+            self.mergeSelected()
+
     def connection_context(self):
         from .boundary_connect import Context
-        hidden=set(self.data.get('hiddenClassIds',[]))
-        blocked={i for i,f in enumerate(self.result.features) if f['properties']['class_id'] in hidden}
+        blocked=self.blocked_features()
         if self.connection_geo is None or self.connection_geo.result is not self.result or self.connection_geo.blocked!=blocked:
-            self.connection_geo=Context(self.result,blocked)
+            self.connection_geo=Context(self.result,blocked,self.tree)
+            self.connection_geo.edge_index=self.edge_index
         return self.connection_geo
 
     @Slot(str)
     def setBoundaryMode(self,mode):
-        if mode not in ('move','connect','span') or self.data['busy']:return
+        if mode not in ('move','connect') or self.data['busy']:return
         self.clearBoundaryConnection()
-        self.notify(boundaryMode=mode,status='Отметьте начало и конец участка на одной границе.' if mode=='span' else 'Потяните границу. Подходящий сосед подсветится во время движения.' if mode=='connect' else 'Потяните участок общей границы.')
+        self.notify(boundaryMode=mode,status='Потяните границу. Подходящий сосед подсветится во время движения.' if mode=='connect' else 'Потяните участок общей границы.')
 
     @Slot()
     def clearBoundaryConnection(self):
-        self.connection_generation+=1;self.connection_pending=None;self.connection_future=None
-        self.connection_first=None;self.connection_span=None;self.connection_target=None
-        if getattr(self,'geometry_operation','')=='connect':self.invalidate_edit_preview()
-        self.notify(connectionLive={},connectionStage=0,connectionPoints=[],connectionInfo='')
+        self.connection_generation+=1;self.connection_pending=None
+        self.connection_target=None;self.connection_plan=None
+        self.display_drag=None
+        self.edge_drag=None
+        if self.data.get('connectionLive'):
+            self.notify(connectionLive={})
 
     def reset_editor(self):
         super().reset_editor()
         if hasattr(self,'connection_generation'):self.clearBoundaryConnection()
+        if hasattr(self,'vertex_marks'):self.clearVertexMarks()
+
+    @Slot(float,float,float,result='QVariantMap')
+    def hoverVertices(self,x,y,tolerance):
+        if self.result is None or self.data['busy'] or self.data.get('polygonsLocked'):
+            return {}
+        from .local_topology import nearby_nodes
+        nodes=nearby_nodes(self.edit_index(),x,y,tolerance,self.blocked_features(),limit=32)
+        return dict(nodes=nodes, **(nodes[0] if nodes else {}))
 
     @Slot(float,float,float,result='QVariantMap')
     def edgeHover(self,x,y,tolerance):
-        value=super().edgeHover(x,y,tolerance)
-        if value and self.data.get('boundaryMode')=='connect':
-            try:
-                drag=self.direct_index().plan(x,y,tolerance,False,self.tree)
-                if drag is not None:value['arc']=[dict(x=float(x),y=float(y)) for x,y in drag.pixels]
-            except ValueError:pass
-        return value
+        if self.edit_tool==4:
+            hovered = self.hoverVertices(x,y,tolerance*2)
+            if hovered.get('distance',float('inf'))>tolerance:
+                return dict(nodes=hovered.get('nodes',[]))
+            return hovered
+        index = self.direct_index()
+        blocked = self.blocked_features()
+        if index is not None:
+            blocked = blocked | index.artifacts
+        hit = index.hit(x,y,tolerance,blocked) if index is not None else None
+        if hit is None:
+            return {}
+        from .local_topology import nearby_nodes
+        point = hit[2]
+        return dict(x=point.x,y=point.y,nodes=nearby_nodes(index,point.x,point.y,tolerance*5,blocked,limit=48))
+
+    @Slot(bool)
+    def setAutoOverlayVisible(self,visible):
+        self.notify(autoDisplay=visible)
+
+    def auto_overlay_active(self):
+        return self.data['autoReady'] and not self.data.get('autoStale',False) and self.data['autoDisplay']
 
     @Slot(float,float,float,bool,result='QVariantList')
     def beginEdgeDrag(self,x,y,tolerance,single):
-        if self.data.get('autoReady') or self.data.get('geometryReady'):
-            self.notify(status='Сначала примените или закройте текущий предпросмотр.');return []
-        self.clearBoundaryConnection();self.connection_tolerance=tolerance
-        points=super().beginEdgeDrag(x,y,tolerance,single)
-        if self.edge_drag is not None and any(i in self.connection_context().blocked for i,j in self.edge_drag.owners):
-            self.cancelEdgeDrag();return []
-        return points
+        if self.data.get('polygonsLocked'):
+            return []
+        if self.auto_overlay_active() or self.data.get('geometryReady'):
+            self.notify(status='Сначала примените или закройте текущий предпросмотр.')
+            return []
+        self.clearBoundaryConnection()
+        self.edge_drag = None
+        index = self.direct_index()
+        if index is None:
+            return []
+        context = self.connection_context()
+        self.connection_tolerance = tolerance
+        if self.edit_tool==4:
+            point = self.snapEditPoint(x,y,tolerance,'vertex')
+            if not point:
+                return []
+            x,y = point['x'],point['y']
+            single = True
+        elif self.data['boundaryMode']=='connect':
+            self.connection_tolerance = tolerance*self.data['snapRadius']/8
+            single = False
+        try:
+            drag = index.plan(x,y,tolerance,single,context.tree,context.blocked,junctions=self.edit_tool==5)
+            if drag is None:
+                return []
+            if any(i in context.blocked for i,_ in drag.owners):
+                raise ValueError('Граница принадлежит скрытой или заблокированной группе.')
+        except ValueError as exc:
+            self.notify(status=str(exc),error=True)
+            return []
+        self.edge_drag = drag
+        from .boundary_drag import JunctionDrag
+        guides = drag.guides() if isinstance(drag,JunctionDrag) else [drag]
+        return [dict(x=float(x),y=float(y),weight=float(weight),start=index==0)
+                for guide in guides for index,((x,y),weight) in enumerate(zip(guide.pixels,guide.weights))]
 
     @Slot()
     def cancelEdgeDrag(self):
         super().cancelEdgeDrag()
-        self.connection_generation+=1;self.connection_pending=None;self.connection_future=None
+        self.connection_generation+=1
+        self.connection_pending=None
+        self.connection_target=None
+        self.connection_plan=None
+        self.display_drag=None
         if self.data.get('connectionLive'):
             generation=self.connection_generation
             QTimer.singleShot(0,lambda:self.notify(connectionLive={}) if generation==self.connection_generation and not getattr(self,'_closing',False) else None)
 
+    def drag_mode(self):
+        if self.edit_tool==5:
+            return self.data['boundaryMode']
+        return 'vertices' if self.data['vertexMode']=='select' else 'move'
+
     @Slot(float,float,float)
     def previewBoundaryConnection(self,dx,dy,tolerance):
-        if self.data.get('boundaryMode')!='connect' or self.edge_drag is None or self.data['busy']:return
-        self.connection_pending=(self.connection_generation,self.result,self.edge_drag,float(dx),float(dy),float(tolerance))
+        if self.edge_drag is None or self.data['busy']:
+            return
+        self.connection_pending=(self.connection_generation,self.result,self.edge_drag,float(dx),float(dy),
+                                 self.connection_tolerance,self.drag_mode())
         self.poll_connection()
 
     def poll_connection(self):
         if self.connection_future is not None and self.connection_future.done():
-            future=self.connection_future;self.connection_future=None
-            try:
-                generation,result,live=future.result()
-                if generation==self.connection_generation and result is self.result and self.edge_drag is not None:
-                    self.connection_target=live.get('target');self.notify(connectionLive=live)
-            except Exception as exc:
-                self.notify(connectionLive=dict(valid=False,message=str(exc),arc=[],areas=[],objects=[]))
+            future=self.connection_future
+            self.connection_future=None
+            generation=self.connection_future_generation
+            if generation==self.connection_generation and self.edge_drag is not None:
+                try:
+                    _,result,live,delta,plan=future.result()
+                    if result is self.result:
+                        if live.get('valid'):
+                            self.connection_target=live.get('target')
+                            self.connection_plan=delta,plan
+                        self.notify(connectionLive=live)
+                except Exception as exc:
+                    self.notify(connectionLive=dict(valid=False,message=str(exc),arc=[],areas=[],objects=[]))
         if self.connection_future is None and self.connection_pending is not None:
-            args=self.connection_pending;self.connection_pending=None
+            args,self.connection_pending=self.connection_pending,None
+            self.connection_future_generation=args[0]
             self.connection_future=self.connection_pool.submit(connection_live_job,self.connection_context(),*args,self.connection_target)
 
     @Slot(float,float)
     def finishEdgeDrag(self,dx,dy):
-        if self.data.get('boundaryMode')!='connect':return super().finishEdgeDrag(dx,dy)
         drag,self.edge_drag=self.edge_drag,None
-        if drag is None or self.data['busy'] or self.edit_tool!=5:return
-        tolerance=getattr(self,'connection_tolerance',1.)
-        # The last pointer position is always recomputed, even if a live preview
-        # was still queued when the mouse was released.
-        self.geometry_primary_id=None;self.geometry_operation='connect'
-        self.start('drag',connection_finish_job,self.connection_context(),drag,dx,dy,tolerance,self.connection_target,self.temp.name,self.document.clone())
-
-    @Slot(float,float,float)
-    def connectBoundaryClick(self,x,y,tolerance):
-        if self.result is None or self.data['busy'] or self.polygon_locked():return
-        if self.data.get('autoReady') or (self.data.get('geometryReady') and getattr(self,'geometry_operation','')!='connect'):
-            self.notify(status='Сначала примените или закройте текущий предпросмотр.');return
-        from .boundary_connect import span_drag
-        try:
-            if self.connection_first is None or self.data.get('connectionStage')==2:
-                self.clearBoundaryConnection();hit=self.direct_index().hit(x,y,tolerance)
-                if hit is None:raise ValueError('Нажмите на границу полигона.')
-                i,j,p=hit
-                if i in self.connection_context().blocked:raise ValueError('Группа скрыта или заблокирована.')
-                self.connection_first=(i,j,(p.x,p.y));self.connection_tolerance=tolerance
-                self.notify(connectionStage=1,connectionPoints=[dict(x=p.x,y=p.y)],connectionInfo='Теперь отметьте конец участка на той же границе.',error=False)
-                return
-            i,j,start=self.connection_first
-            self.connection_span=span_drag(self.connection_context(),i,j,start,(x,y),tolerance)
-            self.notify(connectionStage=2,connectionPoints=[dict(x=float(p[0]),y=float(p[1])) for p in self.connection_span.pixels])
-            self.previewBoundarySpan(self.data.get('connectionAnchor','neighbor'))
-        except ValueError as exc:self.notify(connectionInfo=str(exc),status=str(exc),error=False)
-
-    @Slot(str)
-    def previewBoundarySpan(self,anchor):
-        if self.connection_span is None or self.data['busy'] or self.polygon_locked():return
-        self.invalidate_edit_preview();self.geometry_operation='connect';self.geometry_primary_id=None
-        self.notify(connectionAnchor=anchor,connectionInfo='Готовлю соединение выбранного участка…')
-        self.start('geometry',connection_span_job,self.connection_context(),self.connection_span,self.connection_tolerance,anchor,self.temp.name,self.document.clone())
+        if drag is None or self.data['busy'] or self.edit_tool not in (4,5):
+            return
+        mode = self.drag_mode()
+        if mode=='vertices':
+            operation='move_vertices'
+        elif self.edit_tool==4:
+            operation='move_vertex'
+        else:
+            operation='connect' if mode=='connect' else 'boundary'
+        self.geometry_primary_id=None
+        self.geometry_operation=operation
+        self.connection_pending=None
+        self.display_drag=drag
+        cached=self.connection_plan
+        plan=cached[1] if cached is not None and cached[0]==(dx,dy) else None
+        self.start('drag',connection_finish_job,self.connection_context(),drag,dx,dy,
+                   self.connection_tolerance,self.connection_target,mode,plan)
 
     @Slot()
     def acceptGeometry(self):
@@ -941,7 +1707,7 @@ class WorkspaceBackend(Backend):
 
     @Slot(result=bool)
     def beginSmoothing(self):
-        if self.data['busy'] or self.data.get('autoReady') or (self.data.get('geometryReady') and getattr(self,'geometry_operation','')!='smooth'):
+        if self.data['busy'] or self.auto_overlay_active() or (self.data.get('geometryReady') and getattr(self,'geometry_operation','')!='smooth'):
             self.notify(status='Сначала примените или закройте текущий предпросмотр.');return False
         self.notify(smoothingOpen=True,smoothInfo='',geometryPreviewVisible=True)
         return True
@@ -981,7 +1747,8 @@ class WorkspaceBackend(Backend):
     def setDrawGroup(self,identity):
         if 0<=identity<=len(self.document.classes):
             self.document.settings['draw_class']=identity
-            self.notify(drawClassId=identity)
+            recent = [value for value in self.data.get('drawRecentGroups', []) if value!=identity]
+            self.notify(drawClassId=identity, drawRecentGroups=([identity,*recent][:5] if identity else recent))
 
     def _group_change(self,doc,status,focus=0):
         doc.dissolve_classes=False
@@ -1141,7 +1908,6 @@ class WorkspaceBackend(Backend):
         self.document.source_project = self.project_path
         self.document.view = dict(self.view)
         self.document.manual = _copy_result(self.result)
-        self.autosave_previous_status=self.data.get('status','Готово.')
         self.task('autosave_workspace', save_document, str(self.recovery_path), self.document.clone(), self.raster, self.result)
 
     @Slot(str)
@@ -1301,13 +2067,91 @@ class WorkspaceBackend(Backend):
             return
         self.matching_a=group_record(self.document,sheets[0].id)
         self.matching_b=group_record(self.document,sheets[min(1,len(sheets)-1)].id)
+        self.matching_sources = []
+        self.multi_matching = False
         self.setLineMode(False)
         self.notify(groupMatching=True,matchingSide='A',matchingA=self.matching_a,matchingB=self.matching_b,
                     status='Выберите группу A на карте, затем группу B. Можно также выбрать заливку в карточке листа.',error=False)
 
     @Slot()
     def endGroupMatching(self):
-        self.notify(groupMatching=False,matchingUrl='')
+        self.notify(groupMatching=False,matchingUrl='',matchingSources=[],matchingSheet='')
+        self.matching_cache.clear()
+        self.multi_matching = False
+
+    @Slot()
+    def startMatching(self):
+        self.beginGroupMatching()
+        if self.data.get('groupMatching'):
+            self.multi_matching = True
+            self.resetMatching()
+
+    @Slot()
+    def resetMatching(self):
+        if self.data['busy']:
+            return
+        self.matching_a = {}
+        self.matching_sources = []
+        self.notify(matchingA={}, matchingSources=[], matchingSheet='', matchingUrl='',
+                    status='Выберите основную группу на любом листе.', error=False)
+
+    @Slot(str)
+    def useMatchingSheet(self, identity):
+        self.notify(matchingSheet=identity)
+
+    def publish_matching(self):
+        from .group_matching import paint_groups
+        path = Path(self.temp.name)/'matching.png'
+        paint_groups(self.document, self.raster, self.matching_a, {}, path, self.matching_sources,self.matching_cache)
+        self.revision += 1
+        self.notify(matchingA=self.matching_a, matchingSources=list(self.matching_sources),
+                    matchingUrl=self.url('matching.png'), error=False)
+
+    @Slot(str,int)
+    def toggleMatchingSource(self, sheet, group):
+        from .group_matching import group_record
+        if self.data['busy'] or not group or self.document.sheet(sheet) is None:
+            return
+        try:
+            record = group_record(self.document, sheet, group)
+            if not record.get('group'):
+                return
+            if not self.matching_a.get('group'):
+                self.matching_a = record
+                self.notify(status='Основная группа выбрана. Отметьте соответствующие группы на других листах.')
+            else:
+                index = next((i for i, row in enumerate(self.matching_sources)
+                              if row['sheet'] == sheet and row['group'] == group), None)
+                if index is not None:
+                    self.matching_sources.pop(index)
+                elif sheet == self.matching_a['sheet']:
+                    raise ValueError('Выберите соответствующую группу на другом листе.')
+                elif f'{sheet}:{group}' in self.document.settings.get('matched_groups', []):
+                    raise ValueError('Эта группа уже сопоставлена.')
+                else:
+                    self.matching_sources.append(record)
+            self.publish_matching()
+        except ValueError as exc:
+            self.notify(status=str(exc), error=True)
+
+    @Slot()
+    def applyMatchingSources(self):
+        if self.data['busy'] or not self.matching_sources or self.polygon_locked():
+            return
+        from .group_matching import group_record
+        from .groups import match_groups
+        try:
+            anchor = self.matching_a
+            doc = self.document.clone()
+            doc.manual = _copy_result(self.result)
+            identity = match_groups(doc, [anchor,*self.matching_sources], anchor['classId'])
+            self.matching_a = group_record(doc, anchor['sheet'], anchor['group'])
+            self.matching_sources = []
+            self.matching_apply = True
+            self.notify(matchingA=self.matching_a, matchingSources=[], matchingUrl='')
+            self._group_change(doc, 'Группы привязаны к основной. Можно добавить другие листы.', identity)
+        except ValueError as exc:
+            self.notify(status=str(exc), error=True)
 
     @Slot(str)
     def setMatchingSide(self,side):
@@ -1333,6 +2177,13 @@ class WorkspaceBackend(Backend):
     def pickMatchingGroup(self,x,y):
         if self.raster is None or self.data['busy'] or not self.data.get('groupMatching'):return
         from .group_matching import group_at
+        if getattr(self, 'multi_matching', False):
+            record = group_at(self.document, *self.world(x,y), self.data['matchingSheet'])
+            if record:
+                self.toggleMatchingSource(record['sheet'], record['group'])
+            else:
+                self.notify(status='В этой точке нет группы выбранного листа.')
+            return
         side=self.data['matchingSide']
         record=group_at(self.document,*self.world(x,y),(self.matching_a if side=='A' else self.matching_b).get('sheet',''))
         if record is None:
@@ -1377,16 +2228,20 @@ class WorkspaceBackend(Backend):
         self.line_selection = []
         self.line_drag=None
         self.line_continue=None
+        self.extension_source=None
         self.clearEditSelection()
-        self.notify(lineMode=enabled, lineDraft=[], lineSelection={}, lineSelected=[],lineSelectionUrl='',lineDragPreview=[],lineSelectionPaths=[])
+        self.notify(lineMode=enabled, lineDraft=[], lineSelection={}, lineSelected=[],lineSelectionUrl='',lineDragPreview=[],lineSelectionPaths=[],lineEndPreview={})
 
     @Slot(str)
     def setLineTool(self, tool):
-        if tool not in ('select', 'draw', 'drag', 'vertex', 'split', 'insert', 'remove_vertex'):
+        if tool not in ('select', 'draw', 'drag', 'vertex', 'split', 'insert', 'remove_vertex', 'extend'):
             return
         self.line_points = []
         self.line_continue = None
-        self.notify(lineTool=tool, lineDraft=[])
+        self.extension_source=None
+        self.notify(lineTool=tool,lineDraft=[],lineEndPreview={})
+        if tool=='extend':
+            self.notify(status='Щёлкните рядом со свободным концом линии.')
 
     @Slot(str, bool)
     def setWorkspaceLayer(self, key, value):
@@ -1429,13 +2284,14 @@ class WorkspaceBackend(Backend):
         sheet = self.document.sheet()
         if sheet is None or self.data['busy']:
             return ''
-        h, w = sheet.raster.valid.shape
-        if not (0 <= x < w and 0 <= y < h and sheet.raster.valid[y, x]):
+        raster = self.palette_raster or sheet.raster
+        h, w = raster.valid.shape
+        if not (0 <= x < w and 0 <= y < h and raster.valid[y, x]):
             return ''
         item = next((t for t in self.document.line_types if t['id'] == identity), None)
         if item is None:
             return ''
-        color = '#%02x%02x%02x' % tuple(sheet.raster.rgb[y, x])
+        color = '#%02x%02x%02x' % tuple(raster.rgb[y, x])
         if color not in item['colors']:
             proposed = dict(item, colors=item['colors']+[color])
             if not self.saveLineType(json.dumps(proposed)):
@@ -1514,8 +2370,9 @@ class WorkspaceBackend(Backend):
         self.notify(linePreviewCount=0, linePreviewUrl='')
 
     def line_changed(self):
-        if self.result is not None:
-            preview_overlay(self.document, self.result, Path(self.temp.name)/'overlay.png', Path(self.temp.name)/'lines.png')
+        self.line_index_key=None
+        if self.raster is not None:
+            save_line_overlay(self.document,self.raster,Path(self.temp.name)/'lines.png')
         self.revision += 1
         self.mark_dirty()
         self.publish_document()
@@ -1537,6 +2394,89 @@ class WorkspaceBackend(Backend):
             outside=outside.difference(unary_union(originals).buffer(abs(self.raster.transform.a)*1e-7))
         return outside.length<=max(1e-8,geometry.length*1e-9)
 
+    def line_index(self):
+        key=id(self.document),id(self.document.lines)
+        if getattr(self,'line_index_key',None)!=key:
+            from shapely import STRtree
+            geometries=[feature['geometry'] for feature in self.document.lines]
+            self.line_index_value=geometries,STRtree(geometries)
+            self.line_index_key=key
+        return self.line_index_value
+
+    def extension_plan(self,x,y,tolerance):
+        from .linework import line_extension
+        lines,tree=self.line_index()
+        source=getattr(self,'extension_source',None)
+        if source is None or source[0]>=len(lines):
+            return None
+        return line_extension(lines,tree,*source,self.world(x,y),tolerance*abs(self.raster.transform.a))
+
+    @Slot(float,float,float)
+    def previewLineEnd(self,x,y,tolerance):
+        if not self.line_mutable() or self.data['lineTool']!='extend':
+            return
+        source=getattr(self,'extension_source',None)
+        lines,_=self.line_index()
+        if source is None or source[0]>=len(lines):
+            return
+        i,end=source
+        plan=self.extension_plan(x,y,tolerance)
+        transform=~self.raster.transform
+        start=transform*tuple(lines[i].coords[end])
+        target=transform*plan[2] if plan else None
+        value=dict(start=dict(x=start[0],y=start[1]),target=dict(x=target[0],y=target[1]) if target else {})
+        if self.data['lineEndPreview']!=value:
+            self.notify(lineEndPreview=value)
+
+    def extend_line_click(self,x,y,tolerance):
+        from .linework import finish_line_extension
+        if not self.line_mutable():
+            return
+        lines,tree=self.line_index()
+        point=Point(self.world(x,y))
+        radius=tolerance*abs(self.raster.transform.a)
+        source=getattr(self,'extension_source',None)
+        if source is None:
+            choices=[]
+            for i in tree.query(point.buffer(radius)):
+                if lines[i].is_ring:
+                    continue
+                for end in (0,-1):
+                    distance=point.distance(Point(lines[i].coords[end]))
+                    if distance<=radius:
+                        choices.append((distance,int(i),end))
+            if not choices:
+                self.notify(status='Подведите указатель к концу линии.')
+                return
+            _,i,end=min(choices)
+            self.extension_source=i,end
+            self.previewLineEnd(x,y,tolerance)
+            self.notify(status='Наведите на линию впереди выбранного конца и щёлкните для соединения.')
+            return
+        plan=self.extension_plan(x,y,tolerance)
+        if plan is None:
+            self.notify(status='Подведите указатель к линии на продолжении выбранного конца.')
+            return
+        i,end=source
+        j=plan[0]
+        try:
+            extended,noded=finish_line_extension(lines,plan)
+            if end==0:
+                extended=LineString(list(extended.coords)[::-1])
+            if not self.line_geometry_allowed(extended,[lines[i]]):
+                raise ValueError('Соединение выходит за границу участка.')
+            self.record_undo(None)
+            for index,geometry in ((i,extended),(j,noded)):
+                feature=self.document.lines[index]
+                feature['geometry']=geometry
+                feature['properties']['review']='edited'
+            self.extension_source=None
+            self.line_selection=[self.document.lines[i]['properties']['object_id']]
+            self.line_changed()
+            self.notify(lineEndPreview={},status='Конец линии соединён. Атрибуты обеих линий сохранены.')
+        except ValueError as exc:
+            self.notify(error=True,status=str(exc))
+
     @Slot(float, float, float, bool)
     def lineClick(self, x, y, tolerance, additive=False):
         if self.raster is None or self.data['busy']:
@@ -1545,6 +2485,9 @@ class WorkspaceBackend(Backend):
         if self.document.area is not None and not self.document.area.covers(Point(p)):
             return
         tool = self.data['lineTool']
+        if tool=='extend':
+            self.extend_line_click(x,y,tolerance)
+            return
         if tool == 'draw' and self.line_mutable():
             self.line_points.append(p)
             inverse = ~self.raster.transform
@@ -1649,7 +2592,8 @@ class WorkspaceBackend(Backend):
         self.line_selection = []
         self.line_continue = None
         self.line_drag = None
-        self.notify(lineDraft=[], lineSelected=[], lineSelection={}, lineSelectionUrl='', lineDragPreview=[],lineSelectionPaths=[])
+        self.extension_source=None
+        self.notify(lineDraft=[], lineSelected=[], lineSelection={}, lineSelectionUrl='', lineDragPreview=[],lineSelectionPaths=[],lineEndPreview={})
 
     @Slot()
     def continueLine(self):
@@ -1685,12 +2629,32 @@ class WorkspaceBackend(Backend):
         p = (~self.raster.transform)*end
         self.notify(lineDraft=[dict(x=p[0], y=p[1])])
 
+    @Slot(int,float,float,bool)
+    def changeLineDraftPoint(self,index,x,y,remove):
+        if self.data['busy'] or self.data['lineTool']!='draw' or not self.line_mutable():
+            return
+        if not 0<=index<len(self.line_points):
+            return
+        if index==0 and self.line_continue is not None:
+            self.notify(status='Начальная точка закреплена на конце продолженной линии.',error=False)
+            return
+        if remove:
+            self.line_points.pop(index)
+        else:
+            if not np.isfinite((x,y)).all():
+                return
+            point=self.world(x,y)
+            if self.document.area is not None and not self.document.area.covers(Point(point)):
+                self.notify(status='Переместите точку внутрь участка.',error=True)
+                return
+            self.line_points[index]=point
+        inverse=~self.raster.transform
+        self.notify(lineDraft=[dict(x=float(px),y=float(py)) for px,py in (inverse*p for p in self.line_points)],
+                    status='',error=False)
+
     @Slot()
     def removeLinePoint(self):
-        if self.line_points:
-            self.line_points.pop()
-            inverse = ~self.raster.transform
-            self.notify(lineDraft=[dict(x=(inverse*p)[0], y=(inverse*p)[1]) for p in self.line_points])
+        self.changeLineDraftPoint(len(self.line_points)-1,0.,0.,True)
 
     @Slot(float, float, float, result=bool)
     def beginLineDrag(self, x, y, tolerance):
@@ -1893,7 +2857,50 @@ class WorkspaceBackend(Backend):
     @Slot()
     def checkSeams(self):
         if not self.data['busy'] and self.result is not None:
-            self.task('seams', seam_sites, self.document.clone(), self.result)
+            self.task('seams', seam_job, self.document.clone(), self.result)
+
+    @Slot()
+    def checkTopology(self):
+        if self.raster is not None and not self.data['busy']:
+            from .coverage_review import coverage_sites
+            result=self.result if self.result is not None else Result(self.raster,None,[],[])
+            ignored=tuple(self.document.settings.get('coverage_ignored',[]))
+            self.task('topology',coverage_sites,result,ignored)
+
+    def show_review(self):
+        super().show_review()
+        site=self.review_sites[self.review_index]
+        self.notify(reviewSeam=bool(site.get('alignment')),reviewCoverage=site.get('coverage',''))
+
+    @Slot()
+    def confirmReviewSite(self):
+        if not self.data['busy'] and self.review_started is not None and self.review_index>=0:
+            key=self.review_sites[self.review_index].get('coverage_key')
+            if key:
+                ignored=self.document.settings.get('coverage_ignored',[])
+                if key not in ignored:
+                    self.record_undo(None)
+                    self.document.settings['coverage_ignored']=[*ignored,key]
+                    self.view_dirty=True
+                    self.notify(dirty=True)
+                self.finish_review('Оставлено как есть')
+                self.nextReviewSite()
+                return
+        super().confirmReviewSite()
+
+    @Slot()
+    def previewSeam(self):
+        if self.data['busy'] or self.polygon_locked() or not 0<=self.review_index<len(self.review_sites):
+            return
+        if getattr(self,'seam_revision',None)!=self.edit_revision:
+            self.notify(status='Границы изменились. Проверьте стыки снова.',error=True)
+            return
+        record=self.review_sites[self.review_index].get('alignment')
+        if record:
+            self.geometry_operation='seam'
+            self.geometry_primary_id=None
+            self.start('geometry',seam_preview_job,self.document.clone(),self.result,
+                       record,list(self.blocked_features()),self.temp.name)
 
     @Slot(float, float, float, float)
     def rememberMapView(self, x, y, width, height):
@@ -1949,62 +2956,127 @@ class WorkspaceBackend(Backend):
         self.connection_pool.shutdown(wait=True,cancel_futures=True)
         self.setCompareShortcutEnabled(False)
         self.detail_pool.shutdown(wait=True, cancel_futures=True)
+        self.edit_pool.shutdown(wait=True, cancel_futures=True)
         self.update_cancel.set()
         self.update_pool.shutdown(wait=False,cancel_futures=True)
 
+    updateInstallerOpened = Signal()
+
+    @Slot(bool)
+    def setAutomaticUpdates(self, enabled):
+        self.settings.setValue('updates/automatic',enabled)
+        if not enabled:
+            if self.update_automatic and self.data['updateState']=='downloading':
+                self.update_cancel.set()
+            self.update_automatic = False
+        self.notify(automaticUpdatesEnabled=enabled, updateAutoOpen=False)
+
+    @Slot()
+    def startAutomaticUpdates(self):
+        if self.data['automaticUpdatesEnabled'] and self.data['updateState']=='idle':
+            self.check_for_updates(automatic=True)
+
     @Slot()
     def checkUpdates(self):
-        if self.update_future is not None:return
-        from .updates import check_updates
+        self.check_for_updates(automatic=False)
+
+    def check_for_updates(self, automatic):
+        if self.update_future is not None or self._closing:
+            return
+        from .updates import DEFAULT_FEED, check_updates
         from . import __version__
-        self.update_release=None;self.update_kind='check'
-        self.notify(updateState='checking',updateMessage='Проверяю выпуски…',updateProgress=0,updateNotes='')
-        self.update_future=self.update_pool.submit(check_updates,__version__)
+        self.update_release = None
+        self.update_automatic = automatic
+        self.update_kind = 'check'
+        # Source overrides are available for manually initiated checks only.
+        if automatic:
+            self.update_future = self.update_pool.submit(check_updates,__version__,feed=DEFAULT_FEED)
+        else:
+            self.update_future = self.update_pool.submit(check_updates,__version__)
+        self.notify(updateState='checking',updateMessage='Проверяю выпуски…',updateProgress=0,updateVersion='',updateNotes='',
+                    updateAutoOpen=False)
 
     @Slot()
     def downloadUpdate(self):
-        if self.update_future is not None or not self.update_release:return
+        self.start_update_download(automatic=False)
+
+    def start_update_download(self, automatic):
+        if self.update_future is not None or not self.update_release or self._closing:
+            return
         from .updates import download_update
         from PySide6.QtCore import QStandardPaths
-        self.update_cancel.clear();self.update_progress=(0,self.update_release['size']);self.update_kind='download'
-        folder=Path(QStandardPaths.writableLocation(QStandardPaths.CacheLocation))/'updates'
-        self.notify(updateState='downloading',updateMessage='Загружаю установщик…',updateProgress=0)
-        def progress(done,total):self.update_progress=(done,total)
-        self.update_future=self.update_pool.submit(download_update,self.update_release,folder,progress,self.update_cancel)
+        self.update_automatic = automatic
+        self.update_cancel.clear()
+        self.update_progress = (0,self.update_release['size'])
+        self.update_kind = 'download'
+        folder = Path(QStandardPaths.writableLocation(QStandardPaths.CacheLocation))/'updates'
+
+        def progress(done,total):
+            self.update_progress = (done,total)
+
+        self.update_future = self.update_pool.submit(download_update,self.update_release,folder,progress,self.update_cancel)
+        self.notify(updateState='downloading',updateMessage='Загружаю установщик…',updateProgress=0,updateAutoOpen=False)
 
     @Slot()
     def cancelUpdateDownload(self):
-        self.update_cancel.set()
+        if self.data['updateState']=='downloading':
+            self.update_automatic = False
+            self.update_cancel.set()
+
+    @Slot()
+    def deferUpdate(self):
+        if self.data['updateState']=='ready' and self.update_release:
+            self.settings.setValue('updates/lastOfferedInstaller',self.update_release['name'])
+            self.notify(updateAutoOpen=False)
 
     def poll_updates(self):
-        future=self.update_future
-        if future is None:return
-        if self.data.get('updateState')=='downloading':
-            done,total=self.update_progress;percent=round(done/max(1,total)*100)
-            if percent!=self.data.get('updateProgress'):self.notify(updateProgress=percent)
-        if not future.done():return
-        self.update_future=None
+        future = self.update_future
+        if future is None:
+            return
+        if self.update_kind=='download':
+            done,total = self.update_progress
+            percent = round(done/max(1,total)*100)
+            if percent!=self.data['updateProgress']:
+                self.notify(updateProgress=percent)
+        if not future.done():
+            return
+        self.update_future = None
         try:
-            result=future.result()
+            result = future.result()
             if self.update_kind=='check':
-                self.update_release=result if result['state']=='available' else None
-                self.notify(updateState=result['state'],updateMessage=result['message'],updateVersion=result.get('version',''),updateNotes=result.get('notes',''))
+                self.update_release = result if result['state']=='available' else None
+                if self.update_release and self.update_automatic:
+                    self.notify(updateVersion=result['version'],updateNotes=result.get('notes',''))
+                    self.start_update_download(automatic=True)
+                else:
+                    self.notify(updateState=result['state'],updateMessage=result['message'],
+                                updateVersion=result.get('version',''),updateNotes=result.get('notes',''))
+            elif self.update_kind=='download':
+                self.update_release = result
+                auto_open = (self.update_automatic and self.data['automaticUpdatesEnabled']
+                             and result['name']!=self.settings.value('updates/lastOfferedInstaller',''))
+                self.notify(updateState='ready',updateProgress=100,updateAutoOpen=auto_open,
+                            updateMessage='Установщик загружен и проверен.')
             else:
-                self.update_release=result
-                self.notify(updateState='ready',updateProgress=100,updateMessage='Установщик загружен и проверен. Перед обновлением сохраните работу.')
+                self.notify(updateState='opened',updateMessage='Установщик открыт.',updateAutoOpen=False)
+                self.updateInstallerOpened.emit()
         except Exception as exc:
             from .updates import DownloadCancelled
-            self.notify(updateState='available' if isinstance(exc,DownloadCancelled) and self.update_release else 'error',updateMessage=str(exc))
+            cancelled = isinstance(exc,DownloadCancelled) and self.update_release
+            self.notify(updateState='available' if cancelled else 'error',updateMessage=str(exc),updateAutoOpen=False)
 
     @Slot(result=bool)
     def launchUpdate(self):
-        if self.data['busy'] or self.data.get('updateState')!='ready':return False
-        try:
-            from .updates import launch_installer
-            launch_installer(self.update_release)
-            return True
-        except Exception as exc:
-            self.notify(updateState='error',updateMessage=str(exc));return False
+        if (self._closing or self.data['busy'] or self.data['updateState']!='ready'
+                or self.update_future is not None or not self.update_release):
+            return False
+        from .updates import launch_installer
+        # Cancelling the system installer must not trigger it again at every startup.
+        self.settings.setValue('updates/lastOfferedInstaller',self.update_release['name'])
+        self.update_kind = 'launch'
+        self.update_future = self.update_pool.submit(launch_installer,self.update_release)
+        self.notify(updateState='launching',updateAutoOpen=False,updateMessage='Проверяю и открываю установщик…')
+        return True
 
     @Slot()
     def openReleasePage(self):
@@ -2037,13 +3109,18 @@ class WorkspaceBackend(Backend):
         self.notify(exportFrameBounds=[*self.world(x0, y1), *self.world(x1, y0)])
         self.exportFrameReady.emit()
 
+    def task_executor(self, kind):
+        if kind in ('geometry','drag','merge_direct'):
+            return self.edit_pool
+        return super().task_executor(kind)
+
     def start(self, kind, function, *args):
         if self.data.get('polygonsLocked') and kind in ('geometry', 'drag', 'merge_direct', 'apply', 'segment', 'auto_preview'):
             self.notify(error=True, status='Слой полигонов заблокирован. Разблокируйте его в слоях.')
             return
         from .app import edit_job
         if function is edit_job:
-            args=tuple(args)+(None,)*(7-len(args))+(True,)
+            args=tuple(args)+(None,)*(7-len(args))+(True,kind in ('drag','merge_direct'))
         super().start(kind, function, *args)
 
     def polygon_locked(self):

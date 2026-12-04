@@ -93,7 +93,12 @@ def test_undo_restores_line_highlight_and_autosave_restores_status(tmp_path):
         assert b.document.lines[0]['geometry'].equals_exact(original,0)
         assert not b.data['lineDragPreview'] and not b.data['lineDraft']
         assert (Path(b.temp.name)/'line-selection.png').read_bytes()==highlight
-        b.notify(status='Граница проверена.');b.autosave();wait(b)
+        b.notify(status='Граница проверена.')
+        serial=b.data['statusSerial']
+        b.autosave()
+        assert b.data['backgroundAutosave'] and b.data['statusSerial']==serial
+        wait(b)
+        assert not b.data['backgroundAutosave'] and b.data['statusSerial']==serial
         assert b.data['status']=='Граница проверена.'
         assert 'Копия восстановления' in b.data['autosaveStatus']
 
@@ -140,6 +145,6 @@ def test_line_inspector_is_nonmodal_readable_and_keeps_selection(tmp_path):
         field=w.findChild(QQuickItem,'lineAttributeName');assert field.property('color').name()=='#263445'
         field.forceActiveFocus();QTest.keyClick(w,Qt.Key_F);QTest.qWait(50)
         apply=w.findChild(QQuickItem,'lineApplyAttributes');assert apply.isEnabled()
-        QTest.mouseClick(w,Qt.LeftButton,Qt.NoModifier,apply.mapToScene(QPointF(apply.width()/2,apply.height()/2)).toPoint());QTest.qWait(50)
+        QTest.keyClick(w,Qt.Key_Enter,Qt.ControlModifier);QTest.qWait(50)
         assert b.document.lines[0]['properties']['name']=='f'
         assert panel.property('visible')

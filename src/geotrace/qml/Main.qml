@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import QtQuick.Window
 
 ApplicationWindow {
     id: root
@@ -34,13 +35,9 @@ ApplicationWindow {
     property int lineSampleType:0
     property bool lineSampleSourceOnly:false
     property bool lineSampleOriginal:false
-    property bool compareShiftHeld:false
-    property bool compareShiftUsed:false
-    function noteCompareGesture(){if(compareShiftHeld)compareShiftUsed=true}
-    onActiveChanged:if(!active){compareShiftHeld=false;compareShiftUsed=false}
     function textInputFocused(){
         var item=root.activeFocusItem
-        return !!item && (typeof item.cursorPosition==="number" || typeof item.editable==="boolean" || (typeof item.value==="number" && typeof item.from==="number"))
+        return !!item && item.visible && item.enabled && (typeof item.cursorPosition==="number" || typeof item.editable==="boolean" || (typeof item.value==="number" && typeof item.from==="number"))
     }
     function editGroup(identity){if(workspaceOverlay.item)workspaceOverlay.item.editGroup(identity)}
     function openWorkspacePanel(name) {if(workspaceOverlay.item)workspaceOverlay.item.openPanel(name)}
@@ -48,33 +45,179 @@ ApplicationWindow {
     property string pendingAction: ""
     property url pendingExternalFile
     property bool continueAfterSave: false
+    readonly property bool updateLaunching: appState.updateState==="launching"
+    readonly property bool canAutoOpenUpdate: appState.updateAutoOpen===true && !closingConfirmed &&
+        visible && active && visibility!==Window.Minimized && workspaceTabs.currentIndex===0 &&
+        !appState.rasterUrl && !appState.areaName && !appState.dirty && !appState.busy && !appState.tutorialActive &&
+        !modalOpen && !polygonDialog.visible && !projectMenu.visible && !pendingExternalFile.toString()
+    Timer {
+        id: automaticUpdateTimer
+        objectName: "automaticUpdateTimer"
+        interval: 6000
+        running: root.canAutoOpenUpdate
+        onTriggered: { if (root.canAutoOpenUpdate) root.request("installUpdate") }
+    }
     property bool webMapOpened: false
     property bool sidebarOpen: false
     property bool layersMode: false
     property bool attributesPinned: false
+    property bool polygonInspector: false
+    property bool statusNotice: true
+    readonly property int statusSerial: appState.statusSerial || 0
+    onStatusSerialChanged: {
+        statusNotice=true
+        statusTimer.restart()
+    }
+    Timer {id:statusTimer;interval:6500;onTriggered:root.statusNotice=false}
+    function mapStatusText() {
+        if(appState.error || appState.busy && !appState.backgroundAutosave)return appState.status
+        if(!appState.rasterUrl)return statusNotice ? appState.status : ""
+        if(originalOnly)return "Исходная карта"
+        if(mapMouse.edgeDragging){
+            var live=appState.connectionLive||{}
+            if(live.message)return live.message
+            if((live.sharedArcs||[]).length)return "Зелёным показана общая граница"
+            return vertexTools ? "Перемещение вершин" : "Перемещение границы"
+        }
+        if(!viewing && (polygonDraw || polygonCut || lineEditing && appState.lineTool==="draw")) {
+            var count=mapMouse.draftPoints.length
+            return count ? "Точек: "+count+"  ·  ПКМ по точке — удалить, перетаскивание — переместить" :
+                           "Укажите первую точку на карте"
+        }
+        if(!viewing && !appState.lineMode && modeTabs.currentIndex===2 && editTool.currentIndex===0 &&
+                appState.editSelected.length)return "Выбрано полигонов: "+appState.editSelected.length
+        if(!viewing && lineEditing && appState.lineTool==="select" && (appState.lineSelected||[]).length)
+            return "Выбрано линий: "+appState.lineSelected.length
+        if(statusNotice && appState.status)return appState.status
+        if(attributeBrushMode){
+            if(!attributeBrushSample.id)return "Кисть атрибутов · укажите полигон-образец"
+            return "Образец № "+attributeBrushSample.id+" · щёлкайте по полигонам для переноса полей"
+        }
+        if(attributesPinned && appState.selection.object_id)return "Полигон № "+appState.selection.object_id
+        return ""
+    }
     property bool attributesDismissed: false
     property int lastSelectedId: -1
     readonly property bool attributesShown: attributesPinned
+    property bool attributeBrushMode: false
+    property var attributeBrushSample: ({})
+    property var attributeBrushFields: []
+    property bool attributeBrushOnlyEmpty: true
+    readonly property bool attributeBrushAvailable: workspaceMode && !appState.lineMode && appState.count>0 &&
+        !appState.busy && !appState.polygonsLocked && !appState.geometryReady && !rasterCanvas.showingAuto
+    function clearAttributeBrushSample() {
+        if(attributeBrushSample.id===appState.selection.object_id)backend.clearEditSelection()
+        attributeBrushSample={}
+        attributeBrushFields=[]
+    }
+    function stopAttributeBrush() {
+        if(attributeBrushMode)clearAttributeBrushSample()
+        attributeBrushMode=false
+    }
+    function chooseAttributeBrush() {
+        if(attributeBrushMode){stopAttributeBrush();chooseView();return}
+        if(!attributeBrushAvailable)return
+        chooseView()
+        backend.clearMapStatus()
+        attributesPinned=false
+        pickingDrawGroup=false
+        originalOnly=false
+        attributeBrushMode=true
+        viewing=false
+        viewport.forceActiveFocus()
+    }
+    function brushClick(x,y) {
+        if(!attributeBrushAvailable)return
+        if(!attributeBrushSample.id){
+            var sample=backend.samplePolygonAttributes(x,y)
+            if(!sample.id)return
+            attributeBrushSample=sample
+            brushDialog.open()
+        }else if(!attributeBrushFields.length){
+            brushDialog.open()
+        }else{
+            var fields=attributeBrushSample.fields, patch={}
+            for(var field of fields)
+                if(attributeBrushFields.includes(field.key))patch[field.key]=field.value
+            backend.paintPolygonAttributes(x,y,attributeBrushSample.id,JSON.stringify(patch),attributeBrushOnlyEmpty)
+        }
+    }
+    function toggleLayers() {
+        layersMode=true
+        sidebarOpen=!sidebarOpen
+    }
     property bool originalOnly: false
+    property bool pickingDrawGroup: false
+    property bool drawSnap: false
+    property point lastToolPoint: Qt.point(-1000,-1000)
+    readonly property bool polygonCut: workspaceMode && !lineEditing && !viewing && modeTabs.currentIndex===2 && editTool.currentIndex===1
+    readonly property bool polygonDraw: workspaceMode && !lineEditing && !viewing && modeTabs.currentIndex===2 && editTool.currentIndex===3
+    readonly property bool capturesSnap: polygonCut || polygonDraw && drawSnap
+    readonly property bool vertexTools: workspaceMode && !lineEditing && !viewing && modeTabs.currentIndex===2 && editTool.currentIndex===4
+    function vertexCountLabel(count) {
+        var ending=count%100
+        if(ending>=11 && ending<=14)return count+" вершин"
+        return count+(count%10===1?" вершину":count%10>=2 && count%10<=4?" вершины":" вершин")
+    }
+    function applyEditNow() {
+        if (appState.busy) return
+        if (lineEditing) { backend.finishLine(); return }
+        if (vertexTools && appState.vertexMode==="erase") { backend.eraseMarkedVertices(); return }
+        if (appState.geometryReady) { backend.acceptGeometry(); return }
+        if (polygonCut) backend.previewAndApply("cut")
+        else if (editTool.currentIndex===3) backend.previewAndApply("draw")
+        else if (editTool.currentIndex===0 && appState.editSelected.length>1) backend.previewAndApply("merge")
+    }
     property bool viewing: true
     readonly property string commandKey: Qt.platform.os === "osx" ? "⌘" : "Ctrl"
-    readonly property bool mapKeysEnabled: workspaceTabs.currentIndex===0 && !!appState.rasterUrl && !appState.busy && !autosavePaused && !polygonDialog.visible && !advancedTools.visible && !projectMenu.visible && !root.textInputFocused()
+    readonly property string redoKey: Qt.platform.os === "osx" ? "⌘+Shift+Z" : "Ctrl+Y"
+    readonly property bool mapEscapeEnabled: workspaceTabs.currentIndex===0 && !!appState.rasterUrl && !appState.busy && !modalOpen && !polygonDialog.visible && !projectMenu.visible && !root.textInputFocused()
+    readonly property bool mapKeysEnabled: mapEscapeEnabled && !pointerEditActive
     property bool reviewOpen: false
     property int shownReviewCount: 0
     readonly property bool comparisonEnabled: root.visible && !root.closingConfirmed && !root.textInputFocused() && workspaceTabs.currentIndex===0 && !!appState.rasterUrl && !autosavePaused && !polygonDialog.visible
-    onComparisonEnabledChanged: {backend.setCompareShortcutEnabled(comparisonEnabled);if(!comparisonEnabled){compareShiftHeld=false;compareShiftUsed=false}}
+    onComparisonEnabledChanged: backend.setCompareShortcutEnabled(comparisonEnabled)
     Component.onDestruction: backend.prepareClose()
     function chooseTool(index, lasso) {
+        stopAttributeBrush()
         if(workspaceMode && appState.lineMode) {
-            backend.setLineTool(({0:"select",1:"split",3:"draw",4:"vertex",5:"drag"})[index]||"select")
-            viewing=false;viewport.forceActiveFocus();return
+            chooseLineTool(({0:"select",1:"split",3:"draw",4:"vertex",5:"drag"})[index]||"select")
+            return
         }
+        backend.clearMapStatus()
+        lastToolPoint=Qt.point(-1000,-1000)
+        pickingDrawGroup=false
+        if(workspaceMode && editTool.currentIndex!==index)backend.clearVertexMarks()
         viewing=false; modeTabs.currentIndex=2; editTool.currentIndex=index; lassoToggle.checked=lasso
         viewport.forceActiveFocus()
     }
-    function chooseView() { modeTabs.currentIndex=0; viewing=true; viewport.forceActiveFocus() }
+    function chooseLineTool(tool) {
+        if(tool==="draw" && !(appState.lineTypes||[]).length){openWorkspacePanel("lines");return}
+        backend.clearMapStatus()
+        lastToolPoint=Qt.point(-1000,-1000)
+        backend.setLineTool(tool)
+        viewing=false;viewport.forceActiveFocus()
+    }
+    function switchObjectTools(lines) {
+        if(appState.busy || appState.lineMode===lines)return
+        polygonInspector=false
+        backend.setLineMode(lines)
+        if(lines)reviewOpen=false
+        chooseView()
+        if(lines && !(appState.lineTypes||[]).length)openWorkspacePanel("lines")
+    }
+    function chooseView() {
+        stopAttributeBrush()
+        if(appState.editSelected.length)backend.clearEditSelection()
+        else if(appState.error)backend.clearMapStatus()
+        statusNotice=false
+        lastToolPoint=Qt.point(-1000,-1000);modeTabs.currentIndex=0;viewing=true;viewport.forceActiveFocus()
+    }
     function escapeMap() {
-        if(workspaceMode && (appState.connectionStage>0 || mapMouse.edgeDragging)){mapMouse.clearEdge();backend.clearBoundaryConnection();return}
+        if(attributeBrushMode){chooseView();return}
+        if(pickingDrawGroup){pickingDrawGroup=false;return}
+        if(workspaceMode && mapMouse.abortEditGesture())return
+        if(vertexTools && (appState.vertexMarks||[]).length){backend.clearVertexMarks();return}
         if(lineSampleType){lineSampleType=0;originalOnly=lineSampleOriginal;return}
         if(appState.groupMatching===true){backend.endGroupMatching();return}
         if(workspaceMode && appState.lineMode){backend.clearLineDraft();layoutFrameMode=false;return}
@@ -83,13 +226,17 @@ ApplicationWindow {
     }
     function finishEdit() {
         if(lineEditing){backend.finishLine();return}
+        if(vertexTools && appState.vertexMode==="erase"){if(!mapMouse.vertexBrush)backend.eraseMarkedVertices();return}
         if(appState.geometryReady) backend.acceptGeometry()
-        else if(appState.autoReady) backend.acceptAuto()
+        else if(appState.autoReady && (!workspaceMode || showAutoPreview.checked)) backend.acceptAuto()
         else if(linePreviewButton.visible && linePreviewButton.enabled) linePreviewButton.clicked()
         else if(quickMergeButton.visible && quickMergeButton.enabled) quickMergeButton.clicked()
     }
     property var paletteModel: []
     property var groupNames: []
+    property var groupChoices: []
+    property var scopedGroupChoices: [{id:0,name:""}]
+    property string groupChoicesKey: ""
     property string groupsJson: ""
     property string paletteJson: "[]"
     property var customFieldsModel: []
@@ -100,6 +247,14 @@ ApplicationWindow {
     property var fieldTypeNames: ["Текст", "Целое число", "Дробное число", "Да / Нет", "Дата", "Список"]
     function refreshFieldModel() {
         var names=root.appState.colors.map(function(c){return c.label})
+        var groups=(appState.projectClasses||[]).length ? appState.projectClasses.map(function(row){
+            return {id:row.id,name:row.name,color:row.style.fill}
+        }) : appState.colors.map((row,index)=>({id:index+1,name:row.label,color:row.color}))
+        var key=JSON.stringify(groups)
+        if(key!==groupChoicesKey){
+            groupChoicesKey=key;groupChoices=groups
+            scopedGroupChoices=[{id:0,name:""}].concat(groups)
+        }
         var encodedNames=JSON.stringify(names)
         if(encodedNames!==groupsJson){groupsJson=encodedNames;groupNames=names}
         var encodedPalette = JSON.stringify(root.appState.qualityPalette)
@@ -107,7 +262,10 @@ ApplicationWindow {
         var bulkEncoded = JSON.stringify(root.appState.bulkFields)
         if (bulkEncoded !== bulkFieldsJson) { bulkFieldsJson=bulkEncoded; bulkFieldsModel=root.appState.bulkFields }
         var encoded = JSON.stringify(root.appState.fields)
-        if (encoded !== fieldsJson) { fieldsJson = encoded; customFieldsModel = root.appState.fields }
+        if (encoded !== fieldsJson) {
+            fieldsJson = encoded; customFieldsModel = root.appState.fields
+            if(attributeBrushMode)clearAttributeBrushSample()
+        }
     }
     function customValues() {
         var values = {}
@@ -175,7 +333,9 @@ ApplicationWindow {
             currentIndex: input.currentValue === undefined || input.currentValue === null ? 0 : input.field.type === "boolean" ? (input.currentValue ? 1 : 2) : input.field.choices.indexOf(input.currentValue)+1
         }
     }
-    property bool autosavePaused: (workspaceOverlay.item && workspaceOverlay.item.modalOpen) || helpDialog.visible || autoOptions.visible || promptOptions.visible || mapSettings.visible || webKeyDialog.visible || yandexKeyDialog.visible || basemapFileDialog.visible || areaFileDialog.visible || areaDialog.visible || openDialog.visible || saveDialog.visible || projectSaveDialog.visible || discard.visible || recoveryDialog.visible || busyDialog.visible || edgeDialog.visible || mapMouse.vertexDragging || mapMouse.edgeDragging || mapMouse.lineDragging || mapMouse.lassoDragging || schemaManager.visible || fieldDialog.visible || deleteFieldDialog.visible || bulkConfirm.visible || paletteDialog.visible
+    readonly property bool modalOpen: updateLaunching || brushDialog.visible || (workspaceOverlay.item && workspaceOverlay.item.modalOpen) || helpDialog.visible || autoOptions.visible || mapSettings.visible || webKeyDialog.visible || yandexKeyDialog.visible || basemapFileDialog.visible || areaFileDialog.visible || areaDialog.visible || openDialog.visible || saveDialog.visible || projectSaveDialog.visible || discard.visible || recoveryDialog.visible || busyDialog.visible || schemaManager.visible || fieldDialog.visible || deleteFieldDialog.visible || bulkConfirm.visible || paletteDialog.visible
+    readonly property bool pointerEditActive: mapMouse.vertexDragging || mapMouse.edgeDragging || mapMouse.edgeFinishing || mapMouse.vertexBrush || mapMouse.selectingVertices || mapMouse.lineDragging || mapMouse.lassoDragging || mapMouse.draftIndex>=0
+    readonly property bool autosavePaused: modalOpen || pointerEditActive
     onAutosavePausedChanged: backend.pauseAutosave(autosavePaused)
     function saveProject() {
         if (root.appState.busy) return
@@ -185,6 +345,7 @@ ApplicationWindow {
     Connections {
         target: backend
         function onChanged() {
+            if(mapMouse.edgeFinishing && !root.appState.busy)Qt.callLater(mapMouse.completeEdgePreview)
             var oid=root.appState.selection.object_id || -1
             if (oid!==root.lastSelectedId) { root.lastSelectedId=oid;root.attributesDismissed=false }
             if(root.shownReviewCount!==root.appState.reviewCount){root.shownReviewCount=root.appState.reviewCount;root.reviewOpen=false}
@@ -207,7 +368,6 @@ ApplicationWindow {
     Component.onCompleted: { backend.setCompareShortcutEnabled(root.comparisonEnabled); refreshFieldModel(); if (root.appState.recoveries.length) recoveryDialog.open() }
     component ActionButton: Button {
         id: control
-        onPressed:root.noteCompareGesture()
         hoverEnabled: true
         property string description: Accessible.name || text
         property string shortcutLabel: ""
@@ -236,28 +396,37 @@ ApplicationWindow {
         background: Rectangle { radius: 2; color: tool.highlighted ? "#e1eafa" : tool.hovered ? "#e8ebf0" : "transparent"; border.width: tool.highlighted ? 1 : 0; border.color: "#356ac3" }
     }
     function request(action) {
-        if (root.appState.busy) return
+        if (root.appState.busy || root.updateLaunching) return
         if (action === "run") { perform(action); return }
         if (root.appState.dirty) { pendingAction = action; discard.open() }
         else perform(action)
     }
     function perform(action) {
-        if(action==="installUpdate"){if(backend.launchUpdate()){closingConfirmed=true;root.close()}else{root.openWorkspacePanel("updates")}return}
+        if(action==="installUpdate"){if(!backend.launchUpdate())root.openWorkspacePanel("updates");return}
         if(action==="external"){backend.openFile(pendingExternalFile);pendingExternalFile="";return}
         if (action === "open") openDialog.open()
+        if (action === "newProject" || action === "closeProject") {
+            backend.closeProject()
+            root.chooseView()
+            root.originalOnly=false
+            root.reviewOpen=false
+            if(action==="newProject") root.openWorkspacePanel("sheets")
+        }
         if (action === "run") {
+            if(root.workspaceMode){root.openWorkspacePanel("sheets");return}
             if (autoProfile.currentIndex === 2) backend.previewQuality()
             else backend.previewAuto(groups.currentValue, minimum.value, autoProfile.currentIndex === 1 ? "scan" : "baseline")
         }
         if (action === "close") { backend.discardRecovery(); closingConfirmed = true; root.close() }
     }
     onClosing: function(event) {
-        if (root.appState.busy) { event.accepted = false; busyDialog.open() }
+        if (root.updateLaunching) { event.accepted = false }
+        else if (root.appState.busy) { event.accepted = false; busyDialog.open() }
         else if (root.appState.dirty && !closingConfirmed) { event.accepted = false; request("close") }
         if(event.accepted){root.closingConfirmed=true;backend.prepareClose();if(workspaceOverlay.item)workspaceOverlay.item.closeWindows()}
     }
     FileDialog {
-        id: openDialog
+        id: openDialog; objectName: "openFileDialog"
         title: "Открыть проект или привязанную карту"
         nameFilters: ["Карты и проекты (*.geotrace *.tif *.tiff)", "Проекты GeoTrace (*.geotrace)", "GeoTIFF (*.tif *.tiff)"]
         onAccepted: backend.openFile(selectedFile)
@@ -360,7 +529,7 @@ ApplicationWindow {
         onAccepted: backend.exportReviewLog(selectedFile)
     }
     FileDialog {
-        id: projectSaveDialog
+        id: projectSaveDialog; objectName: "projectSaveDialog"
         title: "Сохранить проект GeoTrace"
         fileMode: FileDialog.SaveFile
         defaultSuffix: "geotrace"
@@ -397,16 +566,21 @@ ApplicationWindow {
         onRejected: root.continueAfterSave = false
     }
     Dialog {
+        objectName:"updateLaunchDialog"; anchors.centerIn:parent; modal:true
+        visible:root.updateLaunching
+        closePolicy:Popup.NoAutoClose
+        title:"Обновление GeoTrace"
+        background:Rectangle {color:"white";border.color:"#dce0e6";radius:4}
+        ColumnLayout {
+            Label {text:root.appState.updateMessage||""}
+            ProgressBar {Layout.fillWidth:true;indeterminate:true}
+        }
+    }
+    Dialog {
         id: busyDialog
         anchors.centerIn: parent; title: "Идёт обработка"; modal: true
         standardButtons: Dialog.Ok
         Label { text: "Дождитесь окончания операции перед закрытием программы." }
-    }
-    Dialog {
-        id: edgeDialog; anchors.centerIn: parent; title: "Область достигает рамки"; modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        Label { width: 370; wrapMode: Text.WordWrap; text: "Выделение может быть обрезано рамкой анализа. Принять его в таком виде? Для полного объекта можно сбросить подсказки и увеличить рамку." }
-        onAccepted: backend.acceptPrompt()
     }
     Dialog {
         id: schemaManager; objectName: "schemaManager"; anchors.centerIn: parent
@@ -504,6 +678,7 @@ ApplicationWindow {
         standardButtons: Dialog.Close
         function filterNow() { backend.filterTable(tableSearch.text,["all","unreviewed","accepted","edited"][reviewFilter.currentIndex],missingFilter.checked,tableGroup.currentIndex) }
         onOpened: filterNow()
+        onClosed: viewport.forceActiveFocus()
         ColumnLayout {
             anchors.fill: parent; spacing: 10
             RowLayout {
@@ -708,18 +883,22 @@ ApplicationWindow {
             Label { text: "Цвета — кандидаты, а не распознанные геологические подразделения. Светлая заливка не исключается автоматически. Ручные правки сохраняются."; Layout.fillWidth: true; wrapMode: Text.WordWrap; font.pixelSize: 11; color: "#687383" }
             RowLayout {
                 Layout.fillWidth: true
-                ActionButton { text: "← К карте"; onClicked: paletteDialog.close() }
+                ActionButton { text: root.appState.paletteBatch ? "← К списку палитр" : "← К карте"; onClicked: {paletteDialog.close();if(root.appState.paletteBatch)backend.showBatchPalettes()} }
                 Item { Layout.fillWidth: true }
-                ActionButton { objectName: "paletteRunButton"; text: "Создать полигоны"; highlighted: true; enabled: !root.appState.busy && root.paletteModel.some(function(item){return item.enabled})
-                    onClicked: { paletteDialog.close(); backend.previewQuality() } }
+                ActionButton { objectName: "paletteRunButton"; text: root.appState.paletteBatch ? "Сохранить палитру" : "Создать полигоны"; highlighted: true; enabled: !root.appState.busy && root.paletteModel.some(function(item){return item.enabled})
+                    onClicked: { paletteDialog.close(); if(root.appState.paletteBatch)backend.confirmBatchPalette();else backend.previewQuality() } }
             }
         }
     }
     Connections { target: backend; function onPalettePrepared() { paletteDialog.open();if(root.lineColourPending){paletteDialog.linePicking=root.lineColourPending;paletteDialog.picking=true;root.lineColourPending=0} } }
     Dialog {
-        id: mapSettings; objectName: "mapSettings"; title: "Настройки карт"; modal: true; anchors.centerIn: parent; width: 460
+        id: mapSettings; objectName: "mapSettings"; title: "Настройки"; modal: true; anchors.centerIn: parent; width: 460
         standardButtons: Dialog.Close
         contentItem: ColumnLayout { spacing: 12
+            Label {text:"Редактирование";font.bold:true;visible:root.workspaceMode}
+            CheckBox {objectName:"floatingActionsToggle";text:"Действия у курсора";visible:root.workspaceMode
+                checked:root.appState.floatingActions===true;onToggled:backend.setFloatingActions(checked)}
+            Rectangle {visible:root.workspaceMode;Layout.fillWidth:true;height:1;color:"#dce0e6"}
             Label { text: "Подложка в редакторе · Tiles API"; font.bold: true }
                         ActionButton {
                             text: root.appState.yandexKeyConfigured ? "Изменить ключ Tiles API…" : "Ввести ключ Tiles API…"
@@ -786,52 +965,63 @@ ApplicationWindow {
                             ActionButton { objectName: "cancelQualityButton"; visible: root.appState.qualityBusy; text: "Остановить расчёт"; Layout.fillWidth: true; enabled: !root.appState.qualityCancelPending; onClicked: backend.cancelQuality() }
                         }
     }
-    Dialog { id: promptOptions; objectName: "promptOptions"; title: "Уточнить область"; modal: false; x: 52; y: 62; width: 300
-        standardButtons: Dialog.Close
-        onOpened: modeTabs.currentIndex=1
-        onClosed: if(modeTabs.currentIndex===1)modeTabs.currentIndex=0
-        contentItem: ColumnLayout {
-                            visible: true; Layout.fillWidth: true; spacing: 9
-                            Label { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#687383"; font.pixelSize: 12
-                                text: "Зелёные точки — нужная область, красные — лишнее. Рамка появится после первой зелёной точки." }
-                            ComboBox { implicitHeight: 34;
-                                id: hintMode; objectName: "hintMode"; Layout.fillWidth: true
-                                model: ["Выбрать полигон", "Включить (+)", "Исключить (−)"]
-                                currentIndex: 1; enabled: !root.appState.busy
+    Dialog {
+        id:brushDialog;objectName:"attributeBrushDialog"
+        title:"Поля для кисти";modal:true;anchors.centerIn:parent;width:460
+        background:Rectangle {color:"white";border.color:"#dce0e6";radius:6}
+        closePolicy:Popup.CloseOnEscape
+        enter: Transition {}
+        exit: Transition {}
+        property var chosen: []
+        onAboutToShow: {
+            chosen=attributeBrushFields.length?attributeBrushFields.slice():(attributeBrushSample.fields||[]).map(field=>field.key)
+            brushOnlyEmpty.checked=attributeBrushOnlyEmpty
+        }
+        onOpened:applyBrushFields.forceActiveFocus()
+        onClosed:{
+            if(!attributeBrushFields.length)clearAttributeBrushSample()
+            viewport.forceActiveFocus()
+        }
+        footer:RowLayout {
+            Item {Layout.fillWidth:true}
+            ActionButton {text:"Отмена";onClicked:brushDialog.close()}
+            ActionButton {
+                id:applyBrushFields;objectName:"applyBrushFields";text:"Использовать"
+                highlighted:true;enabled:brushDialog.chosen.length>0;Layout.rightMargin:12;Layout.bottomMargin:10
+                onClicked:{
+                    attributeBrushFields=brushDialog.chosen.slice()
+                    attributeBrushOnlyEmpty=brushOnlyEmpty.checked
+                    brushDialog.close()
+                }
+            }
+        }
+        Shortcut {sequences:["Return","Enter"];enabled:brushDialog.visible&&!helpDialog.visible&&applyBrushFields.enabled;onActivated:applyBrushFields.clicked()}
+        contentItem:ColumnLayout {
+            Label {text:"Образец · полигон № "+(root.attributeBrushSample.id||"");font.bold:true}
+            ScrollView {
+                Layout.fillWidth:true;Layout.preferredHeight:Math.min(260,fieldOptions.implicitHeight)
+                contentWidth:availableWidth;clip:true
+                ColumnLayout {
+                    id:fieldOptions;width:parent.width
+                    Repeater {
+                        model:root.attributeBrushSample.fields||[]
+                        CheckBox {
+                            required property var modelData
+                            objectName:"brushField_"+modelData.key;Layout.fillWidth:true
+                            text:modelData.label+" · "+modelData.display
+                            contentItem:Label {text:parent.text;leftPadding:parent.indicator.width+7;elide:Text.ElideRight;verticalAlignment:Text.AlignVCenter}
+                            checked:brushDialog.chosen.includes(modelData.key)
+                            onToggled:{
+                                var values=brushDialog.chosen.filter(key=>key!==modelData.key)
+                                if(checked)values.push(modelData.key)
+                                brushDialog.chosen=values
                             }
-                            Label { text: "Метод"; font.pixelSize: 11; color: "#687383" }
-                            ComboBox { implicitHeight: 34;
-                                id: hintMethod; Layout.fillWidth: true
-                                model: root.appState.neuralAvailable ? ["Цвет + подсказки", "MobileSAM · CPU"] : ["Цвет + подсказки"]
-                                enabled: !root.appState.busy
-                                onActivated: backend.invalidateProposal()
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Label { text: "Рамка, px"; Layout.fillWidth: true; font.pixelSize: 11 }
-                                ComboBox { implicitHeight: 34; id: roiSize; model: [256,512,768]; currentIndex: 1; Layout.preferredWidth: 96
-                                    enabled: !root.appState.busy && root.appState.hintCount === 0 }
-                            }
-                            Label { text: "Допуск цвета: " + Math.round(tolerance.value); visible: hintMethod.currentIndex === 0; font.pixelSize: 11; color: "#687383" }
-                            Slider { id: tolerance; Layout.fillWidth: true; from: 5; to: 45; stepSize: 1; value: 22
-                                visible: hintMethod.currentIndex === 0; enabled: !root.appState.busy
-                                onMoved: backend.invalidateProposal() }
-                            ActionButton { text: "Уточнить область"; Layout.fillWidth: true; highlighted: true
-                                enabled: root.appState.hintCount > 0 && !root.appState.busy
-                                onClicked: backend.runPrompt(hintMethod.currentIndex, Math.round(tolerance.value)) }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                ActionButton { text: "− точка"; Layout.fillWidth: true; enabled: root.appState.hintCount > 0 && !root.appState.busy; onClicked: backend.removeHint() }
-                                ActionButton { text: "Сбросить"; Layout.fillWidth: true; enabled: root.appState.hintCount > 0 && !root.appState.busy; onClicked: backend.clearHints() }
-                            }
-                            ActionButton { text: "Принять область"; Layout.fillWidth: true
-                                enabled: root.appState.proposalReady && !root.appState.busy
-                                onClicked: { if (root.appState.touchesEdge) edgeDialog.open(); else backend.acceptPrompt() } }
-                            Label { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#9a6426"; font.pixelSize: 11
-                                visible: root.appState.touchesEdge; text: "Выделение достигает рамки. Возможно, объект обрезан." }
-                            Label { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#687383"; font.pixelSize: 11
-                                text: "Принятые области защищены от автообработки. Изменить вручную: вкладка «Правка»." }
                         }
+                    }
+                }
+            }
+            CheckBox {id:brushOnlyEmpty;objectName:"brushOnlyEmpty";text:"Заполнять только пустые поля"}
+        }
     }
     Dialog {
         id: helpDialog; objectName: "helpDialog"; title: "GeoTrace " + backend.releaseLabel + " · справка"
@@ -853,70 +1043,64 @@ ApplicationWindow {
         contentItem: ColumnLayout { spacing: 14
             Label { text: "Работа с картой"; font.bold: true }
             Label { Layout.fillWidth: true; wrapMode: Text.WordWrap
-                text: "Начните с просмотра. Для оцифровки нажмите «Оцифровать», проверьте палитру и примените результат. Спорные участки собраны в «Проверке». Правки можно отменять." }
+                text: "Начните с просмотра. Откройте «Листы» и выберите сценарий обработки и область. Спорные участки собраны в «Проверке». Правки можно отменять." }
             GridLayout { columns: 2; columnSpacing: 28; rowSpacing: 7
                 Label { text: "Q / V / L"; font.bold: true } Label { text: "Просмотр / выбор / лассо" }
                 Label { text: "B / C / P / N"; font.bold: true } Label { text: "Граница / разделение / полигон / вершины" }
-                Label { text: "D / K / R"; font.bold: true } Label { text: "Оцифровка / палитра / проверка" }
+                Label { text: root.workspaceMode?"D / K / R / H":"D / K / R"; font.bold: true } Label { text: root.workspaceMode?"Обработка / листы / проверка / кисть атрибутов":"Оцифровка / палитра / проверка" }
                 Label { text: "G / A / T"; font.bold: true } Label { text: "Слои / атрибуты / таблица" }
                 Label { text: "[ / ]"; font.bold: true } Label { text: "Предыдущий / следующий участок проверки" }
                 Label { text: "Shift"; font.bold: true } Label { text: "Короткое нажатие: исходник / результат" }
                 Label { text: "F / + / −"; font.bold: true } Label { text: "Вся карта / приблизить / отдалить" }
                 Label { text: "Enter"; font.bold: true } Label { text: "Предпросмотр, применение или объединение" }
                 Label { text: "Esc / Backspace"; font.bold: true } Label { text: "Сбросить линию или выбор / убрать точку" }
-                Label { text: root.commandKey+"+O / S / Shift+S"; font.bold: true } Label { text: "Открыть / сохранить / сохранить как" }
-                Label { text: root.commandKey+"+Z / Shift+Z"; font.bold: true } Label { text: "Отменить / повторить" }
+                Label { text: root.commandKey+"+N / O / S / Shift+S"; font.bold: true } Label { text: "Новый проект / открыть / сохранить / сохранить как" }
+                Label { text: root.commandKey+"+Z / "+root.redoKey; font.bold: true } Label { text: "Отменить / повторить" }
                 Label {visible:root.workspaceMode;text:root.commandKey+"+K";font.bold:true} Label {visible:root.workspaceMode;text:"Найти действие или окно проекта"}
-                Label { text: root.commandKey+"+Enter"; font.bold: true } Label { text: "Применить поля в открытых атрибутах" }
+                Label { text: root.commandKey+"+Enter / "+root.commandKey+"+Shift+Enter"; font.bold: true } Label { text: "Сохранить атрибуты / сразу применить правку" }
                 Label { text: "F1"; font.bold: true } Label { text: "Открыть эту справку" }
             }
             Label { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#566273"
                 text: "Колесо меняет масштаб. Средняя кнопка перемещает карту в любом инструменте; в просмотре можно тянуть левой. Лассо с Shift добавляет полигоны к выбору. Клавиши инструментов работают и в русской раскладке; при вводе текста они отключены." }
             Label { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#566273"
-                text: "«Граница»: «Тянуть» перемещает общий контакт, «Соединение» присоединяет участок к соседу. В режиме «Два клика» отметьте начало и конец и выберите сохраняемый контур. «Перерисовать общую границу» в меню ⋯: выберите двух соседей и нарисуйте новую линию; внешний контур сохраняется." }
+                text: "«Тянуть» перемещает общую границу. «Притянуть» подсвечивает участок, который станет общим. Чтобы передать часть площади между соседями, потяните границу внутрь полигона. В инструменте «Вершины» режим «Тянуть» переносит одну вершину." }
         }
     }
     Shortcut { autoRepeat: false; sequences: ["F1"]; onActivated: helpDialog.open() }
     Shortcut { autoRepeat: false; sequences: ["Q", "Й"]; enabled: root.mapKeysEnabled; onActivated: root.chooseView() }
     Shortcut { autoRepeat: false; sequences: ["V", "М"]; enabled: root.mapKeysEnabled; onActivated: root.chooseTool(0,false) }
-    Shortcut { autoRepeat: false; sequences: ["L", "Д"]; enabled: root.mapKeysEnabled; onActivated: root.chooseTool(0,true) }
+    Shortcut { autoRepeat: false; sequences: ["L", "Д"]; enabled: root.mapKeysEnabled && !root.appState.lineMode; onActivated: root.chooseTool(0,true) }
     Shortcut { autoRepeat: false; sequences: ["B", "И"]; enabled: root.mapKeysEnabled; onActivated: root.chooseTool(5,false) }
     Shortcut { autoRepeat: false; sequences: ["C", "С"]; enabled: root.mapKeysEnabled; onActivated: root.chooseTool(1,false) }
     Shortcut { autoRepeat: false; sequences: ["P", "З"]; enabled: root.mapKeysEnabled; onActivated: root.chooseTool(3,false) }
     Shortcut { autoRepeat: false; sequences: ["N", "Т"]; enabled: root.mapKeysEnabled; onActivated: root.chooseTool(4,false) }
-    Shortcut { autoRepeat: false; sequences: ["D", "В"]; enabled: root.mapKeysEnabled; onActivated: { modeTabs.currentIndex=0;root.request("run") } }
-    Shortcut { autoRepeat: false; sequences: ["K", "Л"]; enabled: root.mapKeysEnabled && root.appState.qualityReady; onActivated: paletteDialog.open() }
-    Shortcut { autoRepeat: false; sequences: ["R", "К"]; enabled: root.mapKeysEnabled && root.appState.reviewCount>0; onActivated: root.reviewOpen=!root.reviewOpen }
+    Shortcut { autoRepeat: false; sequences: ["D", "В"]; enabled: root.mapKeysEnabled; onActivated: {if(root.workspaceMode)root.openWorkspacePanel("sheets");else{modeTabs.currentIndex=0;root.request("run")}} }
+    Shortcut { autoRepeat: false; sequences: ["K", "Л"]; enabled: root.mapKeysEnabled && (root.workspaceMode || root.appState.qualityReady); onActivated: {if(root.workspaceMode)root.openWorkspacePanel("sheets");else paletteDialog.open()} }
+    Shortcut { autoRepeat: false; sequences: ["R", "К"]; enabled: root.mapKeysEnabled && !root.appState.lineMode && root.appState.reviewCount>0; onActivated: root.reviewOpen=!root.reviewOpen }
     Shortcut { autoRepeat: false; sequences: ["[", "Х"]; enabled: root.mapKeysEnabled && root.reviewOpen && reviewPanel.navigationReady && root.appState.reviewPosition>1; onActivated: {backend.previousReviewSite();reviewPanel.selectTool()} }
     Shortcut { autoRepeat: false; sequences: ["]", "Ъ"]; enabled: root.mapKeysEnabled && root.reviewOpen && reviewPanel.navigationReady && root.appState.reviewPosition<root.appState.reviewCount; onActivated: {backend.nextReviewSite();reviewPanel.selectTool()} }
-    Shortcut { autoRepeat: false; sequences: ["G", "П"]; enabled: root.mapKeysEnabled; onActivated: root.sidebarOpen=!root.sidebarOpen }
-    Shortcut { autoRepeat: false; sequences: ["A", "Ф"]; enabled: root.mapKeysEnabled; onActivated: root.attributesPinned=!root.attributesPinned }
-    Shortcut { autoRepeat: false; sequences: ["T", "Е"]; enabled: root.mapKeysEnabled && root.appState.count>0; onActivated: polygonDialog.open() }
+    Shortcut { autoRepeat: false; sequences: ["G", "П"]; enabled: root.mapKeysEnabled; onActivated: root.toggleLayers() }
+    Shortcut { autoRepeat: false; sequences: ["A", "Ф"]; enabled: root.mapKeysEnabled; onActivated: {root.polygonInspector=false;root.attributesPinned=!root.attributesPinned} }
+    Shortcut {autoRepeat:false;sequences:["H","Р"];enabled:root.mapKeysEnabled&&root.attributeBrushAvailable;onActivated:root.chooseAttributeBrush()}
+    Shortcut { autoRepeat: false; sequences: ["T", "Е"]; enabled: root.mapKeysEnabled && !root.appState.lineMode && root.appState.count>0; onActivated: polygonDialog.open() }
     Shortcut { autoRepeat: false; sequences: ["F", "А"]; enabled: root.mapKeysEnabled; onActivated: viewport.fit() }
     Shortcut { autoRepeat: true; sequences: ["+", "="]; enabled: root.mapKeysEnabled; onActivated: viewport.zoomAtCenter(1.3) }
     Shortcut { autoRepeat: true; sequences: ["-"]; enabled: root.mapKeysEnabled; onActivated: viewport.zoomAtCenter(1/1.3) }
-    Shortcut { autoRepeat: false; sequences: ["Escape"]; enabled: root.mapKeysEnabled; onActivated: root.escapeMap() }
+    Shortcut { autoRepeat: false; sequences: ["Escape"]
+        enabled: root.mapKeysEnabled || root.mapEscapeEnabled && (mapMouse.edgeDragging || mapMouse.vertexBrush || mapMouse.selectingVertices || mapMouse.draftIndex>=0)
+        onActivated: root.escapeMap() }
     Shortcut { autoRepeat: false; sequences: ["Backspace"]; enabled: root.mapKeysEnabled && (root.lineEditing || root.appState.editPoints.length>0); onActivated: {if(root.lineEditing)backend.removeLinePoint();else backend.removeEditPoint()} }
-    Shortcut { autoRepeat: false; sequences: ["Return","Enter"]; enabled: root.mapKeysEnabled && (root.appState.autoReady || !root.viewing) && !root.originalOnly; onActivated: root.finishEdit() }
-    Shortcut { autoRepeat: false; sequences: ["Ctrl+Return", "Ctrl+Enter"]; enabled: !root.appState.lineMode && root.attributesShown && attributesPanel.scopeData.count>0 && !root.appState.busy && !root.autosavePaused && !polygonDialog.visible && workspaceTabs.currentIndex===0; onActivated: applyAttributesButton.clicked() }
-    Shortcut { autoRepeat: false; sequences: [StandardKey.Open]; enabled: !root.autosavePaused && !polygonDialog.visible; onActivated: root.request("open") }
+    Shortcut { autoRepeat: false; sequences: ["Return","Enter"]; enabled: root.mapKeysEnabled && (root.appState.autoReady || !root.viewing) && !root.originalOnly && !root.attributeBrushMode; onActivated: root.finishEdit() }
+    Shortcut { autoRepeat:false; sequences:["Ctrl+Shift+Return","Ctrl+Shift+Enter"]; enabled:root.workspaceMode&&root.mapKeysEnabled&&!root.originalOnly&&!root.viewing&&!root.attributeBrushMode; onActivated:root.applyEditNow() }
+    Shortcut { autoRepeat: false; sequences: ["Ctrl+Return", "Ctrl+Enter"]; enabled: attributesPanel.visible && attributesPanel.scopeData.count>0 && !root.appState.busy && !root.autosavePaused && !polygonDialog.visible && workspaceTabs.currentIndex===0; onActivated: applyAttributesButton.clicked() }
+    Shortcut { autoRepeat:false; sequences:[StandardKey.New]; enabled:root.workspaceMode&&!root.autosavePaused&&!polygonDialog.visible&&!root.appState.busy;onActivated:root.request("newProject") }
+    Shortcut { autoRepeat: false; sequences: [StandardKey.Open]; enabled: !root.appState.busy && !root.autosavePaused && !polygonDialog.visible; onActivated: root.request("open") }
     Shortcut { autoRepeat: false; sequences: [StandardKey.Undo]; enabled: !root.autosavePaused && !root.textInputFocused() && !root.appState.busy; onActivated: backend.undo() }
     Shortcut { autoRepeat: false; sequences: [StandardKey.Redo]; enabled: !root.autosavePaused && !root.textInputFocused() && !root.appState.busy; onActivated: backend.redo() }
     Shortcut { autoRepeat: false; sequences: [StandardKey.Save]; enabled: root.appState.rasterUrl !== "" && !root.appState.busy && !root.autosavePaused && !polygonDialog.visible; onActivated: root.saveProject() }
     Shortcut { autoRepeat: false; sequences: [StandardKey.SaveAs]; enabled: root.appState.rasterUrl !== "" && !root.appState.busy && !root.autosavePaused && !polygonDialog.visible; onActivated: projectSaveDialog.open() }
 
     ColumnLayout {
-        Keys.priority:Keys.BeforeItem
-        Keys.onPressed:function(event){
-            if(event.key===Qt.Key_Shift&&!event.isAutoRepeat&&root.comparisonEnabled){root.compareShiftHeld=true;root.compareShiftUsed=!!(event.modifiers&(Qt.ControlModifier|Qt.AltModifier|Qt.MetaModifier))}
-            else if(root.compareShiftHeld&&event.key!==Qt.Key_Shift)root.compareShiftUsed=true
-            event.accepted=false
-        }
-        Keys.onReleased:function(event){
-            if(event.key===Qt.Key_Shift&&!event.isAutoRepeat){if(root.compareShiftHeld&&!root.compareShiftUsed&&root.comparisonEnabled)backend.triggerCompareShortcut();root.compareShiftHeld=false}
-            event.accepted=false
-        }
-        TapHandler {acceptedButtons:Qt.AllButtons;onPressedChanged:if(pressed)root.noteCompareGesture()}
         anchors.fill: parent; spacing: 0
         Rectangle {
             Layout.fillWidth: true; Layout.preferredHeight: 48; color: "#ffffff"
@@ -948,7 +1132,7 @@ ApplicationWindow {
             Label {
                 objectName: "projectTitle"; anchors.centerIn: parent
                 width: Math.max(80,parent.width-2*Math.max(headerLeft.width+28,headerRight.width+28))
-                text: (root.appState.dirty ? "●  " : "")+(root.appState.projectName || root.appState.filename || "Новый проект")
+                text: (root.appState.dirty ? "●  " : "")+(root.appState.projectName || (root.appState.tutorialActive ? "Учебный проект" : root.appState.filename || "Новый проект"))
                 color: "#252f3d"; font.bold: true; font.pixelSize: 14; elide: Text.ElideMiddle; horizontalAlignment: Text.AlignHCenter
                 ToolTip.visible: titleHover.hovered; ToolTip.delay: 550; ToolTip.text: text
                 HoverHandler { id: titleHover }
@@ -960,10 +1144,13 @@ ApplicationWindow {
                     enabled: !!root.appState.rasterUrl && !root.appState.busy; onClicked: root.saveProject() }
                 ActionButton { text: "↶"; objectName: "undoButton"; description: "Отменить действие"; shortcutLabel: root.commandKey+"+Z"
                     enabled: root.appState.canUndo && !root.appState.busy; onClicked: backend.undo() }
-                ActionButton { text: "↷"; objectName: "redoButton"; description: "Повторить действие"; shortcutLabel: root.commandKey+"+Shift+Z"
+                ActionButton { text: "↷"; objectName: "redoButton"; description: "Повторить действие"; shortcutLabel: root.redoKey
                     enabled: root.appState.canRedo && !root.appState.busy; onClicked: backend.redo() }
                 ActionButton { text: "Проект ▾"; objectName: "projectMenuButton"; onClicked: projectMenu.popup()
                     Menu { id: projectMenu
+                        MenuItem {text:"Новый проект";onTriggered:root.request("newProject")}
+                        MenuItem {text:"Закрыть проект";enabled:!!root.appState.rasterUrl;onTriggered:root.request("closeProject")}
+                        MenuSeparator {}
                         Menu {title:"Листы и участок";enabled:!root.appState.busy
                             MenuItem {text:"Добавить карты…";onTriggered:root.openWorkspacePanel("add")}
                             MenuItem {text:"Листы проекта…";onTriggered:root.openWorkspacePanel("sheets")}
@@ -980,6 +1167,7 @@ ApplicationWindow {
                         }
                         Menu {title:"Проверка";enabled:!!root.appState.rasterUrl&&!root.appState.busy
                             MenuItem {text:"Сомнительные участки";onTriggered:root.reviewOpen=true}
+                            MenuItem {text:"Проверить покрытие";onTriggered:backend.checkTopology()}
                             MenuItem {text:"Стыки и покрытие";onTriggered:root.openWorkspacePanel("seams")}
                             MenuItem {text:"Сводка участка…";onTriggered:root.openWorkspacePanel("summary")}
                         }
@@ -993,7 +1181,7 @@ ApplicationWindow {
                         MenuItem {text:"Контрольные сохранения…";enabled:!!root.appState.rasterUrl&&!root.appState.busy;onTriggered:root.openWorkspacePanel("checkpoints")}
                     }
                 }
-                ActionButton {text:"⚙";objectName:"openMapSettings";description:"Настройки карт";onClicked:mapSettings.open()}
+                ActionButton {text:"⚙";objectName:"openMapSettings";description:"Настройки";onClicked:mapSettings.open()}
                 ActionButton { text: "?"; objectName: "helpButton"; description: "Краткая справка"; shortcutLabel: "F1"; onClicked: helpDialog.open() }
             }
         }
@@ -1001,12 +1189,12 @@ ApplicationWindow {
         RowLayout {
             visible: workspaceTabs.currentIndex===0
             Layout.fillWidth: true; Layout.fillHeight: true; spacing: 1
-            Rectangle { Layout.preferredWidth: 42; Layout.fillHeight: true; color: "#f4f5f7"
+            Rectangle { objectName:"toolRail";Layout.preferredWidth:42;Layout.fillHeight:true;color:"#f4f5f7"
                 Column { anchors.top: parent.top; anchors.topMargin: 6; anchors.horizontalCenter: parent.horizontalCenter; spacing: 4
                     MapTool { objectName: "viewToolButton"; iconName: "view"; width: 34; height: 34
                         Accessible.name: "Просмотр"; description: "Перемещение карты без выбора полигонов"; shortcutLabel: "Q"
                         highlighted: root.viewing; onClicked: root.chooseView() }
-                    Repeater { model: ["↖", "⌁", "↔", "╱", "⬡", "⋮"]
+                    Repeater { model: ["↖", "⌁", "↔", "╱", "⬡", "◇"]
                         delegate: MapTool { required property int index; required property string modelData
                             iconName: ["cursor","lasso","boundary","split","polygon","vertices"][index]
                             objectName: "toolButton_"+index;visible:!root.appState.lineMode; width: 34; height: 34; implicitHeight: 34; leftPadding: 0; rightPadding: 0; text: modelData
@@ -1016,17 +1204,30 @@ ApplicationWindow {
                             enabled: !root.appState.busy && !!root.appState.rasterUrl; onClicked: root.chooseTool([0,0,5,1,3,4][index],index===1)
                         }
                     }
-                    ActionButton { text: "⋯"; description: "Дополнительные инструменты"; objectName: "moreEditTools";visible:!root.appState.lineMode; width: 34; leftPadding: 0; rightPadding: 0; onClicked: advancedTools.popup()
-                        Menu { id: advancedTools
-                            MenuItem { text: "Перерисовать общую границу"; ToolTip.visible: hovered; ToolTip.delay: 550; ToolTip.text: "Заменить границу двух соседей нарисованной линией"; onTriggered: root.chooseTool(2,false) }
-                            MenuItem { text: "Уточнить область…"; onTriggered: promptOptions.open() }
-                            MenuItem { text: "Параметры оцифровки…"; onTriggered: autoOptions.open() }
+                    Repeater {
+                        model: root.workspaceMode && root.appState.lineMode ? [
+                            {tool:"select",icon:"cursor",label:"Выбрать линию",shortcut:"V"},
+                            {tool:"draw",icon:"polyline",label:"Нарисовать линию",shortcut:"P"},
+                            {tool:"drag",icon:"boundary",label:"Перетянуть линию",shortcut:"B"},
+                            {tool:"vertex",icon:"vertices",label:"Редактировать вершины линии",shortcut:"N"},
+                            {tool:"split",icon:"split",label:"Разделить линию",shortcut:"C"}
+                        ] : []
+                        delegate: MapTool {
+                            required property var modelData
+                            objectName:"lineTool_"+modelData.tool
+                            iconName:modelData.icon;width:34;height:34
+                            Accessible.name:modelData.label;shortcutLabel:modelData.shortcut
+                            highlighted:!root.viewing && (root.appState.lineTool===modelData.tool ||
+                                modelData.tool==="vertex" && ["insert","remove_vertex"].includes(root.appState.lineTool))
+                            enabled:!!root.appState.rasterUrl&&!root.appState.busy &&
+                                (modelData.tool==="select" || !root.appState.lineLocked)
+                            onClicked:root.chooseLineTool(modelData.tool)
                         }
                     }
                     Rectangle { width: 26; height: 1; color: "#d9dde3"; anchors.horizontalCenter: parent.horizontalCenter }
                     MapTool { iconName: "layers"; objectName: "layersButton"; width: 34; leftPadding: 0; rightPadding: 0; highlighted: root.sidebarOpen
                         Accessible.name: "Слои"; description: "Показать / скрыть слои"; shortcutLabel: "G"
-                        onClicked: {root.layersMode=true;root.sidebarOpen=!root.sidebarOpen} }
+                        onClicked: root.toggleLayers() }
                 }
             }
             Rectangle {
@@ -1192,40 +1393,71 @@ ApplicationWindow {
             ColumnLayout {
                 Layout.fillWidth: true; Layout.fillHeight: true; spacing: 0
                 Flow { Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4; padding: 4
-                    ActionButton {visible:root.workspaceMode;text:"Листы";objectName:"workspaceSheetsButton";enabled:!root.appState.busy;onClicked:root.openWorkspacePanel("sheets")}
-                    ComboBox {visible:root.workspaceMode;implicitWidth:115;implicitHeight:30;model:["Полигоны","Линии"];currentIndex:root.appState.lineMode?1:0;enabled:!!root.appState.rasterUrl&&!root.appState.busy
-                        onActivated:{backend.setLineMode(currentIndex===1);root.viewing=true;if(currentIndex===1&&!(root.appState.lineTypes||[]).length)root.openWorkspacePanel("lines")}}
-                    ActionButton {visible:!root.appState.lineMode; text: "Оцифровать"; description: "Подготовить автоматическую оцифровку"; shortcutLabel: "D"; objectName: "autoPreviewButton"; enabled: !!root.appState.rasterUrl && !root.appState.busy
+                    Rectangle {
+                        id:objectToolSwitch;objectName:"objectToolSwitch";visible:root.workspaceMode
+                        color:"#e7edf5";border.color:"#d4ddea";radius:5
+                        width:toolModes.implicitWidth+4;height:34
+                        Row {id:toolModes;anchors.centerIn:parent;spacing:2
+                            ActionButton {objectName:"polygonToolsMode";text:"Полигоны";highlighted:!root.appState.lineMode
+                                enabled:!!root.appState.rasterUrl&&!root.appState.busy;onClicked:root.switchObjectTools(false)}
+                            ActionButton {objectName:"lineToolsMode";text:"Линии";highlighted:root.appState.lineMode===true
+                                enabled:!!root.appState.rasterUrl&&!root.appState.busy;onClicked:root.switchObjectTools(true)}
+                        }
+                    }
+                    Item {visible:root.workspaceMode;width:7;height:1}
+                    ActionButton {visible:root.workspaceMode;text:"Листы";objectName:"workspaceSheetsButton";description:"Листы проекта и способы оцифровки";shortcutLabel:"D";enabled:!root.appState.busy;onClicked:root.openWorkspacePanel("sheets")}
+                    ActionButton {visible:!root.workspaceMode&&!root.appState.lineMode; text: "Оцифровать"; description: "Подготовить автоматическую оцифровку"; shortcutLabel: "D"; objectName: "autoPreviewButton"; enabled: !!root.appState.rasterUrl && !root.appState.busy
                         onClicked: {modeTabs.currentIndex=0; root.request("run")} }
-                    ActionButton {visible:!root.appState.lineMode; text: "Палитра"; objectName: "openPaletteButton"; shortcutLabel: "K"; description: "Подготовить группы цветов"; enabled: root.appState.qualityReady && !root.appState.busy; onClicked: paletteDialog.open() }
+                    ActionButton {visible:!root.workspaceMode&&!root.appState.lineMode; text: "Палитра"; objectName: "openPaletteButton"; shortcutLabel: "K"; description: "Подготовить группы цветов"; enabled: root.appState.qualityReady && !root.appState.busy; onClicked: paletteDialog.open() }
                     ActionButton {visible:!root.appState.lineMode; text: "Проверка · "+root.appState.reviewCount; objectName: "reviewToggle"; shortcutLabel: "R"; description: "Открыть / закрыть проверку"; highlighted: root.reviewOpen; enabled: root.appState.reviewCount>0
                         onClicked: root.reviewOpen=!root.reviewOpen }
                     ActionButton { id: compareButton; objectName: "compareOriginalButton"; text: root.originalOnly ? "Исходник" : "Результат"; highlighted: root.originalOnly; enabled: !!root.appState.rasterUrl
                         onClicked: root.originalOnly=!root.originalOnly; description: "Исходник / результат"; shortcutLabel: "Shift" }
                     ActionButton {visible:!root.appState.lineMode; text: "Таблица"; objectName: "openTableButton"; shortcutLabel: "T"; description: "Открыть таблицу полигонов"; enabled: root.appState.count>0 && !root.appState.busy; onClicked: polygonDialog.open() }
-                    ActionButton { text: "Атрибуты"; objectName: "attributesToggle"; shortcutLabel: "A"; description: "Показать / скрыть атрибуты"; highlighted: root.attributesPinned; onClicked: root.attributesPinned=!root.attributesPinned }
+                    ActionButton {text:root.appState.lineMode?"Атрибуты линий":"Атрибуты";objectName:root.appState.lineMode?"linePropertiesAction":"attributesToggle"
+                        shortcutLabel:"A";description:"Показать / скрыть атрибуты";highlighted:root.attributesPinned;onClicked:{root.polygonInspector=false;root.attributesPinned=!root.attributesPinned}}
+                    ActionButton {objectName:"attributeBrushButton";visible:root.workspaceMode&&!root.appState.lineMode;text:"Кисть";shortcutLabel:"H"
+                        description:"Взять поля с образца и перенести их на другие полигоны";enabled:root.attributeBrushAvailable
+                        highlighted:root.attributeBrushMode;onClicked:root.chooseAttributeBrush()}
+                    ActionButton {text:"Типы и цвет…";visible:root.workspaceMode&&root.appState.lineMode;onClicked:root.openWorkspacePanel("lines")}
                     ActionButton { text: "−"; objectName: "zoomOutButton"; description: "Уменьшить карту"; shortcutLabel: "−"; onClicked: viewport.zoomAtCenter(1/1.3) }
                     ActionButton { text: "Вписать"; objectName: "fitMapButton"; description: "Показать всю карту"; shortcutLabel: "F"; onClicked: viewport.fit() }
                     ActionButton { text: "+"; objectName: "zoomInButton"; description: "Увеличить карту"; shortcutLabel: "+"; onClicked: viewport.zoomAtCenter(1.3) }
+                    ActionButton {text:"Параметры оцифровки";visible:!root.workspaceMode&&!root.appState.lineMode;onClicked:autoOptions.open()}
                 }
-                RowLayout {visible:root.workspaceMode&&root.appState.lineMode;Layout.fillWidth:true;spacing:4
-                    Repeater {model:[{text:"Выбрать",tool:"select"},{text:"Рисовать",tool:"draw"},{text:"Тянуть",tool:"drag"},{text:"Вершина",tool:"vertex"},{text:"Разделить",tool:"split"}]
-                        delegate:ActionButton {required property var modelData;text:modelData.text;highlighted:root.appState.lineTool===modelData.tool;enabled:!root.appState.busy
-                            onClicked:{if(modelData.tool==="draw"&&!(root.appState.lineTypes||[]).length){root.openWorkspacePanel("lines");return}backend.setLineTool(modelData.tool);root.viewing=false;viewport.forceActiveFocus()}}}
-                    ActionButton {text:"Завершить";description:"Закончить рисование линии";shortcutLabel:"Enter";enabled:(root.appState.lineDraft||[]).length>1&&!root.appState.busy;onClicked:backend.finishLine()}
-                    ActionButton {text:"Продолжить";enabled:(root.appState.lineSelected||[]).length===1&&!root.appState.busy;onClicked:{backend.continueLine();root.viewing=false}}
-                    ActionButton {text:"Атрибуты";objectName:"linePropertiesAction";shortcutLabel:"A";enabled:(root.appState.lineSelected||[]).length>0;onClicked:root.openWorkspacePanel("lineAttributes")}
-                    ActionButton {text:"Типы и цвет…";onClicked:root.openWorkspacePanel("lines")}
-                    ActionButton {text:"Действия ▾";enabled:!root.appState.busy;onClicked:lineActions.popup()
-                        Menu {id:lineActions
-                            MenuItem {text:"Соединить выбранные линии";enabled:(root.appState.lineSelected||[]).length>1;onTriggered:backend.joinSelectedLines()}
-                            MenuItem {text:"Удалить выбранные линии";enabled:(root.appState.lineSelected||[]).length>0;onTriggered:backend.deleteSelectedLines()}
-                            MenuSeparator {}
-                            MenuItem {text:"Продолжить с другого конца";enabled:(root.appState.lineDraft||[]).length===1;onTriggered:backend.reverseContinuation()}
-                            MenuItem {text:"Добавить вершину на линии";onTriggered:{backend.setLineTool("insert");root.viewing=false}}
-                            MenuItem {text:"Удалить ближайшую вершину";onTriggered:{backend.setLineTool("remove_vertex");root.viewing=false}}
-                        }}
-                    Item {Layout.fillWidth:true}
+                RowLayout {
+                    objectName:"attributeBrushBar";visible:root.attributeBrushMode;Layout.fillWidth:true
+                    Label {leftPadding:10;Layout.fillWidth:true;text:root.attributeBrushSample.id?
+                        "Образец № "+root.attributeBrushSample.id+" · полей "+root.attributeBrushFields.length:
+                        "Щёлкните по полигону-образцу"}
+                    ActionButton {text:"Поля…";objectName:"editBrushFields";visible:!!root.attributeBrushSample.id;onClicked:brushDialog.open()}
+                    ActionButton {text:"Другой образец";visible:!!root.attributeBrushSample.id
+                        onClicked:root.clearAttributeBrushSample()}
+                    ActionButton {text:"Закончить";shortcutLabel:"Esc";onClicked:root.chooseView()}
+                }
+                Flow {id:lineActionsBar;objectName:"lineActionsBar";parent:viewport;z:110
+                    x:root.sidebarOpen?toolsSidebar.width+4:4;y:reviewPanel.visible?reviewPanel.height+8:4
+                    width:Math.max(1,viewport.usableWidth-8);height:implicitHeight;spacing:4;padding:5
+                    visible:root.workspaceMode&&root.appState.lineMode&&
+                        (nSelected>0||nDraft>1||(root.appState.lineCount||0)>1||workingWithVertices)
+                    Rectangle {parent:viewport;x:lineActionsBar.x;y:lineActionsBar.y;width:lineActionsBar.width;height:lineActionsBar.height
+                        visible:lineActionsBar.visible;z:109;color:"#f5f7fa";border.color:"#dce0e6";radius:3
+                        MouseArea {anchors.fill:parent;acceptedButtons:Qt.AllButtons;onWheel:function(wheel){wheel.accepted=true}}}
+                    readonly property int nSelected:(root.appState.lineSelected||[]).length
+                    readonly property int nDraft:(root.appState.lineDraft||[]).length
+                    readonly property bool canEdit:!root.appState.busy&&!root.appState.lineLocked
+                    readonly property bool workingWithVertices:root.lineEditing&&["vertex","insert","remove_vertex"].includes(root.appState.lineTool)
+                    ActionButton {text:"Завершить";description:"Закончить рисование линии";shortcutLabel:"Enter";visible:lineActionsBar.nDraft>1;enabled:lineActionsBar.canEdit;onClicked:backend.finishLine()}
+                    ActionButton {text:"Продолжить";visible:lineActionsBar.nSelected===1&&!lineActionsBar.nDraft;enabled:lineActionsBar.canEdit;onClicked:{backend.continueLine();root.viewing=false}}
+                    ActionButton {text:"Другой конец";visible:lineActionsBar.nDraft===1&&lineActionsBar.nSelected===1;enabled:lineActionsBar.canEdit;onClicked:backend.reverseContinuation()}
+                    ActionButton {text:"Дотянуть конец";objectName:"extendLineAction";visible:(root.appState.lineCount||0)>1&&!lineActionsBar.nDraft;enabled:lineActionsBar.canEdit
+                        highlighted:root.lineEditing&&root.appState.lineTool==="extend";onClicked:root.chooseLineTool("extend")}
+                    ActionButton {text:"+ Вершина";visible:lineActionsBar.workingWithVertices;enabled:lineActionsBar.canEdit
+                        highlighted:root.appState.lineTool==="insert";onClicked:root.chooseLineTool("insert")}
+                    ActionButton {text:"− Вершина";visible:lineActionsBar.workingWithVertices;enabled:lineActionsBar.canEdit
+                        highlighted:root.appState.lineTool==="remove_vertex";onClicked:root.chooseLineTool("remove_vertex")}
+                    ActionButton {text:"Соединить линии";visible:lineActionsBar.nSelected>1;enabled:lineActionsBar.canEdit;onClicked:backend.joinSelectedLines()}
+                    ActionButton {text:"Удалить выбранные";visible:lineActionsBar.nSelected>0;enabled:lineActionsBar.canEdit;onClicked:backend.deleteSelectedLines()}
                 }
                 RowLayout {visible:root.workspaceMode&&(root.appState.linePreviewCount||0)>0;Layout.fillWidth:true
                     Label {text:"Бета-предложения линий: "+(root.appState.linePreviewCount||0);leftPadding:8}
@@ -1249,7 +1481,10 @@ ApplicationWindow {
                             CheckBox { implicitHeight: 30; id: showReviewMark; objectName: "showReviewMark"; text: "Подсветка"; checked: true }
                             ActionButton { text: root.appState.autoReady ? "Применить и править" : "Исправить"; visible: root.appState.reviewPosition>0 && modeTabs.currentIndex===0; enabled: reviewPanel.navigationReady
                                 onClicked: {if(!root.appState.autoReady || backend.applyForReview()){modeTabs.currentIndex=2;reviewPanel.selectTool()}} }
-                            ActionButton { text: "Подтвердить участок"; visible: root.appState.reviewActive; enabled: reviewPanel.navigationReady; onClicked: {backend.confirmReviewSite();reviewPanel.selectTool()} }
+                            ActionButton { text:"Предпросмотр стыка";visible:root.appState.reviewSeam===true;enabled:!root.appState.busy;onClicked:{modeTabs.currentIndex=2;backend.previewSeam()} }
+                            ActionButton { text: root.appState.reviewCoverage ? "Оставить как есть" : "Подтвердить участок"; visible: root.appState.reviewActive; enabled: reviewPanel.navigationReady; onClicked: {backend.confirmReviewSite();reviewPanel.selectTool()} }
+                            ActionButton { text: "Исправить стык"; visible: !!root.appState.reviewCoverage && root.appState.reviewCoverage!=="uncovered"; enabled: reviewPanel.navigationReady
+                                onClicked:{root.chooseTool(5,false);backend.setBoundaryMode("connect")} }
                             ActionButton { text: "×"; objectName: "closeReview"; Accessible.name: "Закрыть проверку"; onClicked: root.reviewOpen=false }
                             ActionButton { text: "Журнал…"; visible: root.appState.reviewLogged>0; onClicked: reviewSaveDialog.open() }
                         }
@@ -1258,53 +1493,157 @@ ApplicationWindow {
                 }
                 Flow { id: contextActions; objectName: "contextActions"
                     parent: viewport; x: root.sidebarOpen ? toolsSidebar.width+4 : 4; y: reviewPanel.visible ? reviewPanel.height+8 : 4; z: 110
-                    width: viewport.usableWidth-8; height: implicitHeight; padding: 5
-                    Rectangle { parent: viewport; x: contextActions.x; y: contextActions.y; width: contextActions.width; height: contextActions.height; visible: contextActions.visible; color: "#f5f7fa"; border.color: "#dce0e6"; radius: 3; z: 109; MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: function(wheel){wheel.accepted=true} } }
-                    visible: !root.appState.smoothingOpen && (root.appState.autoReady || (!root.viewing && modeTabs.currentIndex===2 && (root.appState.editSelected.length || root.appState.editPoints.length || root.appState.geometryReady || editTool.currentIndex===5 || editTool.currentIndex===3))); spacing: 4
-                    RowLayout {visible:root.workspaceMode&&!root.lineEditing&&modeTabs.currentIndex===2;spacing:6;height:32
-                        Label {text:"Толщина";color:"#566273";font.pixelSize:12}
-                        Slider {objectName:"editStrokeSlider";implicitWidth:95;from:.5;to:4;stepSize:.1;value:root.appState.editStrokeWidth||1.4;onMoved:backend.setEditStrokeWidth(value)}
-                        Label {text:(root.appState.editStrokeWidth||1.4).toFixed(1)+" px";font.pixelSize:11;color:"#687383"}
+                    width: Math.max(1,viewport.usableWidth-8-(editCommitRow.hasAction?editCommitRow.width+4:0)); height: implicitHeight; padding: 5
+                    Rectangle { parent: viewport; x: contextActions.x; y: contextActions.y; width: viewport.usableWidth-8; height: Math.max(contextActions.height,editCommitRow.hasAction?editCommitRow.height+10:0); visible: contextActions.visible; color: "#f5f7fa"; border.color: "#dce0e6"; radius: 3; z: 109; MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: function(wheel){wheel.accepted=true} } }
+                    visible: !root.appState.smoothingOpen && (root.appState.autoReady || (!root.viewing && modeTabs.currentIndex===2 && (root.appState.editSelected.length || root.appState.editPoints.length || root.appState.geometryReady || editTool.currentIndex===5 || editTool.currentIndex===3 || root.polygonCut || root.vertexTools))); spacing: 4
+                    Row {visible:root.workspaceMode&&!root.lineEditing&&!root.viewing&&modeTabs.currentIndex===2;spacing:4
+                        Label {text:"Толщина";color:"#566273";anchors.verticalCenter:parent.verticalCenter}
+                        Slider {objectName:"editStrokeSlider";width:64;implicitHeight:30;from:.5;to:4;stepSize:.1;value:root.appState.editStrokeWidth||1.4;onMoved:backend.setEditStrokeWidth(value)}
+                        Label {text:(root.appState.editStrokeWidth||1.4).toFixed(1);color:"#687383";anchors.verticalCenter:parent.verticalCenter}
                     }
                     RowLayout {visible:root.workspaceMode&&!root.lineEditing&&modeTabs.currentIndex===2&&editTool.currentIndex===3;spacing:4;height:32
-                        ComboBox {objectName:"drawGroupChoice";implicitWidth:210;implicitHeight:30;model:[{id:0,name:"Автоматическая группа"}].concat(root.appState.projectClasses||[]);textRole:"name";valueRole:"id";currentIndex:model.findIndex(function(c){return c.id===root.appState.drawClassId});onActivated:backend.setDrawGroup(currentValue)}
-                        ActionButton {text:"+ Группа";onClicked:root.openWorkspacePanel("newGroup")}
+                        Rectangle {width:15;height:15;radius:3;color:(drawGroupButton.current.style||{}).fill||"#ccd5df"}
+                        ActionButton {id:drawGroupButton;objectName:"drawGroupChoice"
+                            readonly property var current:(root.appState.projectClasses||[]).find(row=>row.id===root.appState.drawClassId)||({})
+                            width:Math.min(230,implicitWidth)
+                            text:root.pickingDrawGroup?"Щёлкните полигон…":(current.name||"Автоматическая группа")+" ▾"
+                            onClicked:{drawGroupQuery.clear();drawGroupPopup.open();drawGroupQuery.forceActiveFocus()}
+                            Popup {id:drawGroupPopup;width:300;height:290;y:drawGroupButton.height+5
+                                padding:8;focus:true;closePolicy:Popup.CloseOnEscape|Popup.CloseOnPressOutside
+                                background:Rectangle {color:"white";border.color:"#cbd4e1";radius:5}
+                                contentItem:ColumnLayout {
+                                    TextField {id:drawGroupQuery;Layout.fillWidth:true;placeholderText:"Название или номер группы"}
+                                    ListView {Layout.fillWidth:true;Layout.fillHeight:true;clip:true;spacing:2
+                                        model:[{id:0,name:"Автоматическая группа",style:{fill:"#ccd5df"}}].concat(root.appState.projectClasses||[])
+                                          .filter(row=>(row.id+" "+row.name).toLowerCase().indexOf(drawGroupQuery.text.trim().toLowerCase())>=0)
+                                          .sort((a,b)=>{
+                                              var recent=root.appState.drawRecentGroups||[]
+                                              var ai=recent.indexOf(a.id),bi=recent.indexOf(b.id)
+                                              return a.id===0?-1:b.id===0?1:(ai<0?100:ai)-(bi<0?100:bi)||a.id-b.id
+                                          })
+                                        delegate:ItemDelegate {required property var modelData;width:ListView.view.width;height:31
+                                            onClicked:{backend.setDrawGroup(modelData.id);drawGroupPopup.close();viewport.forceActiveFocus()}
+                                            contentItem:RowLayout {Rectangle {width:15;height:15;radius:3;color:modelData.style.fill}
+                                                Label {Layout.fillWidth:true;elide:Text.ElideRight;text:modelData.id?modelData.id+" · "+modelData.name:modelData.name}}
+                                        }
+                                    }
+                                    RowLayout {ActionButton {text:"Взять с карты";enabled:root.appState.count>0;onClicked:{drawGroupPopup.close();root.pickingDrawGroup=true;viewport.forceActiveFocus()}}
+                                        ActionButton {text:"Новая группа";onClicked:{drawGroupPopup.close();root.openWorkspacePanel("newGroup")}}}
+                                }
+                            }
+                        }
+                    }
+                    CheckBox {objectName:"drawSnapToggle";visible:root.polygonDraw;text:"Магнит";implicitHeight:30;checked:root.drawSnap
+                        onToggled:root.drawSnap=checked
+                        ToolTip.visible:hovered;ToolTip.delay:450;ToolTip.text:"Привязывать точки полигона к существующим границам"}
+                    ComboBox {id:cutSnapType;objectName:"cutSnapType";visible:root.capturesSnap;width:162;implicitHeight:30;textRole:"label";valueRole:"key"
+                        model:[{key:"both",label:"Вершины и рёбра"},{key:"vertex",label:"Вершины"},{key:"edge",label:"Рёбра"}]
+                        currentIndex:model.findIndex(row=>row.key===(root.appState.snapType||"both"))
+                        ToolTip.visible:hovered;ToolTip.delay:450
+                        ToolTip.text:currentValue==="vertex"?"Привязка только к существующим вершинам":currentValue==="edge"?"Привязка к любой точке ребра":"Привязка к вершинам и рёбрам с приоритетом близких вершин"
+                        onActivated:backend.setSnapOptions(currentValue,root.appState.snapRadius||8)}
+                    ActionButton { text: "− точка"; shortcutLabel: "Backspace"; visible: root.appState.editPoints.length>0; enabled: !root.appState.busy; onClicked: backend.removeEditPoint() }
+                    Row {visible:root.capturesSnap || root.workspaceMode&&!root.viewing&&modeTabs.currentIndex===2&&editTool.currentIndex===5&&root.appState.boundaryMode==="connect";spacing:4
+                        Label {text:root.polygonDraw?"Радиус":"Магнит";color:"#566273";anchors.verticalCenter:parent.verticalCenter}
+                        SpinBox {objectName:"snapRadius";width:82;implicitHeight:30;from:2;to:32;value:root.appState.snapRadius||8
+                            onValueModified:backend.setSnapOptions(root.appState.snapType||"both",value);Accessible.name:"Радиус магнита в пикселях"
+                            ToolTip.visible:radiusHover.hovered;ToolTip.delay:450
+                            ToolTip.text:"Расстояние от курсора, на котором срабатывает привязка. В пикселях экрана."
+                            HoverHandler{id:radiusHover}}
+                    }
+                    CheckBox {objectName:"snapIntersections";visible:root.capturesSnap;text:"Пересечения";implicitHeight:30
+                        checked:root.appState.snapIntersections===true;enabled:root.appState.snapType!=="vertex"
+                        ToolTip.visible:intersectionHover.hovered;ToolTip.delay:450
+                        ToolTip.text:enabled?"Привязка к точке, где пересекаются рёбра разных полигонов":"Доступно с привязкой к рёбрам"
+                        HoverHandler{id:intersectionHover}
+                        onClicked:backend.setSnapIntersections(checked)}
+                    RowLayout {visible:root.vertexTools;spacing:5;height:32
+                        Repeater {model:[{key:"drag",label:"Тянуть"},{key:"erase",label:"Ластик"},{key:"select",label:"Выбрать"}]
+                            ActionButton {required property var modelData;objectName:"vertexMode_"+modelData.key
+                                text:modelData.label;highlighted:root.appState.vertexMode===modelData.key;enabled:!root.appState.busy
+                                description:modelData.key==="drag"?"Перетащить одну вершину":modelData.key==="erase"?"ЛКМ отмечает, ПКМ снимает отметку, Enter удаляет отмеченные вершины":"Выделить щелчками или лассо и потянуть за любую отмеченную вершину"
+                                onClicked:{mapMouse.abortEditGesture();backend.setVertexMode(modelData.key);viewport.forceActiveFocus()}}}
+                        ActionButton {id:eraseVertexButton;text:"Удалить "+root.vertexCountLabel((root.appState.vertexMarks||[]).length);shortcutLabel:"Enter";visible:root.appState.vertexMode==="erase";enabled:(root.appState.vertexMarks||[]).length>0&&!root.appState.busy&&!mapMouse.vertexBrush;onClicked:backend.eraseMarkedVertices()}
+                        Label {visible:root.appState.vertexMode!=="drag";text:"Вершин: "+(root.appState.vertexMarks||[]).length;color:"#566273"}
+                        ActionButton {text:"Снять отметки";visible:(root.appState.vertexMarks||[]).length>0;onClicked:backend.clearVertexMarks()}
                     }
                     Label { text: "Выбрано: "+root.appState.editSelected.length; padding: 6; visible: root.appState.editSelected.length>0 }
                     ActionButton { text: "Объединить · "+root.appState.editSelected.length; id: quickMergeButton; objectName: "quickMergeButton"; description: "Объединить выбранные полигоны"; shortcutLabel: "Enter"; visible: editTool.currentIndex===0 && root.appState.editSelected.length>1; enabled: !root.appState.busy; onClicked: backend.mergeSelected() }
-                    ActionButton { text: "Предпросмотр"; objectName: "mergePreviewButton"; visible: editTool.currentIndex===0 && root.appState.editSelected.length>1; enabled: !root.appState.busy; onClicked: backend.previewGeometry("merge") }
                     ActionButton { text: "Атрибуты"; visible: root.appState.editSelected.length>0; onClicked: root.attributesPinned=true }
                     ActionButton { text: "Снять выбор"; shortcutLabel: "Esc"; visible: root.appState.editSelected.length>0; enabled: !root.appState.busy; onClicked: backend.clearEditSelection() }
                     RowLayout {visible:root.workspaceMode&&modeTabs.currentIndex===2&&editTool.currentIndex===5;spacing:5
                         ComboBox {objectName:"boundaryModeChoice";implicitWidth:145;implicitHeight:30
-                            model:[{key:"move",name:"Тянуть"},{key:"connect",name:"Соединение"},{key:"span",name:"Два клика"}];textRole:"name";valueRole:"key"
+                            model:[{key:"move",name:"Тянуть"},{key:"connect",name:"Притянуть"}];textRole:"name";valueRole:"key"
                             currentIndex:model.findIndex(function(m){return m.key===(root.appState.boundaryMode||"move")});enabled:!root.appState.busy
+                            ToolTip.visible:hovered;ToolTip.delay:450
+                            ToolTip.text:currentValue==="connect"?"Подтянуть границу к соседнему полигону. Общая часть подсвечивается зелёным.":"Сдвинуть участок границы. На стыке соседние контуры перемещаются вместе."
+                            delegate:ItemDelegate {required property var modelData;text:modelData.name;width:parent?parent.width:145
+                                ToolTip.visible:hovered;ToolTip.delay:450
+                                ToolTip.text:modelData.key==="connect"?"Состыковать с соседним контуром":"Передвинуть границу и сохранить покрытие"}
                             onActivated:{mapMouse.clearEdge();backend.setBoundaryMode(currentValue);viewport.forceActiveFocus()}}
-                        Label {text:"Сохранить:";visible:root.appState.boundaryMode==="span"&&root.appState.connectionStage===2;color:"#566273"}
-                        ComboBox {objectName:"boundaryAnchorChoice";visible:root.appState.boundaryMode==="span"&&root.appState.connectionStage===2;implicitWidth:155;implicitHeight:30
-                            model:[{key:"neighbor",name:"Контур соседа"},{key:"source",name:"Выбранный контур"}];textRole:"name";valueRole:"key"
-                            currentIndex:root.appState.connectionAnchor==="source"?1:0;enabled:!root.appState.busy;onActivated:backend.previewBoundarySpan(currentValue)}
-                        ActionButton {text:"Выбрать заново";visible:root.appState.connectionStage>0;enabled:!root.appState.busy;onClicked:backend.clearBoundaryConnection()}
                     }
-                    Label {visible:root.workspaceMode&&editTool.currentIndex===5&&!!text;width:Math.min(410,implicitWidth);elide:Text.ElideRight;padding:6
-                        property var live:root.appState.connectionLive||{}
-                        text:root.appState.boundaryMode==="span"?(root.appState.connectionInfo||"Нажмите начало и конец участка"):(live.valid===false?live.message:live.valid?(live.snapped?"Привязка к контуру соседа":live.objects.length>1?"Новая общая граница":"Перемещение границы")+" · объектов: "+live.objects.length:"")
-                        color:live.valid===false?"#aa3544":"#566273";ToolTip.visible:tipHover.hovered;ToolTip.text:text;HoverHandler{id:tipHover}
-                    }
-                    CheckBox { implicitHeight: 30; id: singleEdge; objectName: "singleEdge"; visible: modeTabs.currentIndex===2 && editTool.currentIndex===5 && root.appState.boundaryMode!=="span"; text: "Одна вершина" }
-                    ActionButton { text: "− точка"; shortcutLabel: "Backspace"; visible: root.appState.editPoints.length>0; enabled: !root.appState.busy; onClicked: backend.removeEditPoint() }
+                    CheckBox { implicitHeight: 30; id: singleEdge; objectName: "singleEdge"; visible: modeTabs.currentIndex===2 && editTool.currentIndex===5 && root.appState.boundaryMode!=="connect"; text: "Одна вершина"
+                        ToolTip.visible:hovered;ToolTip.delay:450;ToolTip.text:"Сместить одну вершину границы вместе с её примыканиями"}
+                    ActionButton {text:"Замкнуть";objectName:"closeCut";visible:root.polygonCut&&root.appState.editPoints.length>=3&&!root.appState.geometryReady
+                        enabled:!root.appState.busy;description:"Соединить конец разреза с первой точкой и применить";onClicked:backend.closeCut()}
                     ActionButton { text: "Сбросить линию"; shortcutLabel: "Esc"; visible: root.appState.editPoints.length>0; enabled: !root.appState.busy; onClicked: backend.clearEditLine() }
-                    ActionButton { text: "Предпросмотр"; id: linePreviewButton; objectName: "linePreviewButton"; description: "Проверить нарисованную правку"; shortcutLabel: "Enter"; visible: modeTabs.currentIndex===2 && editTool.currentIndex>=1 && editTool.currentIndex<=3
-                        enabled: !root.appState.busy && root.appState.editPoints.length >= (editTool.currentIndex===3 ? 3 : 2) && (editTool.currentIndex===3 || root.appState.editSelected.length===(editTool.currentIndex===1 ? 1 : 2))
-                        onClicked: backend.previewGeometry(editTool.currentIndex===3 ? "draw" : editTool.currentIndex===1 ? "split" : "boundary") }
-                    ActionButton { text: "Применить правку"; objectName: "applyGeometryButton"; description: "Применить подготовленную правку"; shortcutLabel: "Enter"; highlighted: true; visible: root.appState.geometryReady && root.appState.geometryPreviewVisible!==false; enabled: !root.appState.busy; onClicked: backend.acceptGeometry() }
-                    Label { text: root.appState.autoSummary; width: Math.min(implicitWidth,contextActions.width-10); wrapMode: Text.WordWrap; padding: 6; visible: root.appState.autoReady; color: "#566273" }
-                    CheckBox { implicitHeight: 30; id: showAutoPreview; objectName: "showAutoPreview"; text: "Новый результат"; visible: root.appState.autoReady; checked: true }
+                    Label { text: root.appState.autoStale ? "Предпросмотр устарел. Запустите обработку снова." : root.appState.autoSummary; width: Math.min(implicitWidth,contextActions.width-10); wrapMode: Text.WordWrap; padding: 6; visible: root.appState.autoReady; color: "#566273" }
+                    CheckBox { implicitHeight: 30; id: showAutoPreview; objectName: "showAutoPreview"; text: "Новый результат"; visible: root.appState.autoReady; checked: true
+                        onCheckedChanged:if(root.workspaceMode)backend.setAutoOverlayVisible(checked) }
                     Connections { target: backend; function onChanged(){if(!root.appState.autoReady)showAutoPreview.checked=true} }
-                    ActionButton { text: "Применить результат"; objectName: "autoAcceptButton"; shortcutLabel: "Enter"; visible: root.appState.autoReady; enabled: !root.appState.busy; highlighted: true; onClicked: backend.acceptAuto() }
+                    ActionButton { text: "Применить результат"; objectName: "autoAcceptButton"; shortcutLabel: "Enter"; visible: root.appState.autoReady; enabled: !root.appState.busy && !root.appState.autoStale; highlighted: true; onClicked: backend.acceptAuto() }
                     ActionButton { text: "Отклонить"; objectName: "autoDiscardButton"; visible: root.appState.autoReady; enabled: !root.appState.busy; onClicked: backend.discardAuto() }
                 }
+                Row {
+                    id:editCommitRow;objectName:"editCommitRow";parent:viewport;z:111
+                    x:contextActions.x+viewport.usableWidth-width-13;y:contextActions.y+5
+                    visible:contextActions.visible && hasAction
+                    readonly property bool canApply:root.appState.geometryReady && root.appState.geometryPreviewVisible!==false
+                    readonly property bool canMerge:!root.viewing && modeTabs.currentIndex===2 && editTool.currentIndex===0 && root.appState.editSelected.length>1
+                    readonly property bool canPreview:!root.viewing && modeTabs.currentIndex===2 && editTool.currentIndex>=1 && editTool.currentIndex<=3
+                    readonly property bool hasAction:canApply || canMerge || canPreview
+                    width:hasAction?Math.max(linePreviewButton.implicitWidth,applyGeometryButton.implicitWidth):0
+                    ActionButton { text: "Предпросмотр"; objectName: "mergePreviewButton"; width:parent.width; visible: editCommitRow.canMerge && !editCommitRow.canApply; enabled: !root.appState.busy; onClicked: backend.previewGeometry("merge") }
+                    ActionButton { text: "Предпросмотр"; id: linePreviewButton; objectName: "linePreviewButton"; width:parent.width; description: "Проверить нарисованную правку"; shortcutLabel: "Enter"; visible: editCommitRow.canPreview && !editCommitRow.canApply
+                        enabled: !root.appState.busy && root.appState.editPoints.length >= (editTool.currentIndex===3 ? 3 : 2) && (root.polygonCut || editTool.currentIndex===3 || root.appState.editSelected.length===(editTool.currentIndex===1 ? 1 : 2))
+                        onClicked: {if(root.polygonCut)backend.finishCut(false);else backend.previewGeometry(editTool.currentIndex===3 ? "draw" : editTool.currentIndex===1 ? "split" : "boundary")} }
+                    ActionButton { id:applyGeometryButton; text: "Применить правку"; objectName: "applyGeometryButton"; width:parent.width; description: "Применить подготовленную правку"; shortcutLabel: "Enter"; highlighted: true; visible: editCommitRow.canApply; enabled: !root.appState.busy; onClicked: backend.acceptGeometry() }
+                }
 
+                Rectangle {
+                    id:floatingEditActions;objectName:"floatingEditActions";parent:viewport;z:120
+                    color:"#ffffff";border.color:"#cbd4e1";radius:5
+                    width:floatingRow.implicitWidth+10;height:floatingRow.implicitHeight+8
+                    readonly property real leftInset:root.sidebarOpen?toolsSidebar.width+4:0
+                    readonly property real topInset:lineActionsBar.visible?lineActionsBar.y+lineActionsBar.height+5:
+                        contextActions.visible?contextActions.y+contextActions.height+5:reviewPanel.visible?reviewPanel.height+8:4
+                    readonly property bool hasPreview:root.appState.geometryReady&&!root.appState.smoothingOpen
+                    readonly property bool canPreview:!hasPreview && linePreviewButton.visible&&linePreviewButton.enabled
+                    readonly property bool canMerge:!hasPreview && quickMergeButton.visible&&quickMergeButton.enabled
+                    readonly property bool canErase:!hasPreview && root.vertexTools&&eraseVertexButton.visible&&eraseVertexButton.enabled
+                    readonly property bool lineDraft:root.lineEditing && (root.appState.lineDraft||[]).length>0
+                    readonly property bool canFinishLine:lineDraft && (root.appState.lineDraft||[]).length>=2
+                    readonly property bool canRemovePoint:!hasPreview&&(lineDraft || !root.appState.lineMode && root.appState.editPoints.length>0)
+                    x:Math.max(leftInset+4,Math.min(leftInset+viewport.usableWidth-width-4,
+                         root.lastToolPoint.x+width+28<leftInset+viewport.usableWidth?root.lastToolPoint.x+26:root.lastToolPoint.x-width-26))
+                    y:Math.max(topInset,root.lastToolPoint.y+height+28<viewport.height?root.lastToolPoint.y+24:root.lastToolPoint.y-height-24)
+                    visible:root.workspaceMode && root.appState.floatingActions && !root.originalOnly &&
+                            root.lastToolPoint.x>=0 && !root.viewing && !root.appState.busy && !root.appState.smoothingOpen &&
+                            !root.appState.groupMatching && !root.pickingDrawGroup && !root.lineSampleType &&
+                            !mapMouse.pressed && !mapMouse.panning && !mapMouse.edgeDragging &&
+                            (hasPreview||canPreview||canMerge||canFinishLine||canErase||canRemovePoint)
+                    Row {id:floatingRow;anchors.centerIn:parent;spacing:4
+                        ActionButton {text:"Убрать точку";objectName:"floatingRemovePoint";visible:floatingEditActions.canRemovePoint
+                            onClicked:{if(root.lineEditing)backend.removeLinePoint();else backend.removeEditPoint()}}
+                        ActionButton {text:"Предпросмотр";visible:floatingEditActions.canPreview;onClicked:linePreviewButton.clicked()}
+                        ActionButton {text:"Применить";visible:floatingEditActions.hasPreview;highlighted:true;onClicked:backend.acceptGeometry()}
+                        ActionButton {text:"Отменить";objectName:"floatingDiscardPreview";visible:floatingEditActions.hasPreview;onClicked:backend.discardGeometryPreview()}
+                        ActionButton {text:"Объединить";visible:floatingEditActions.canMerge;onClicked:backend.mergeSelected()}
+                        ActionButton {text:"Завершить линию";visible:floatingEditActions.canFinishLine;onClicked:backend.finishLine()}
+                        ActionButton {text:eraseVertexButton.text;visible:floatingEditActions.canErase;onClicked:backend.eraseMarkedVertices()}
+                        ActionButton {text:"Снять отметки";objectName:"floatingClearVertexMarks";visible:floatingEditActions.canErase;onClicked:backend.clearVertexMarks()}
+                    }
+                }
                 Flickable {
                     id: viewport; objectName: "mapViewport"
                     Layout.fillWidth: true; Layout.fillHeight: true
@@ -1367,10 +1706,11 @@ ApplicationWindow {
                     property bool fitting: false
                     property string polygonViewKey:[zoom,contentX,contentY,frameX,frameY,width,height,root.appState.polygonEpoch,root.appState.geometryReady,root.appState.geometryPreviewVisible,root.appState.autoPreviewUrl,JSON.stringify(root.appState.editSelected),(root.appState.selection||{}).object_id,mapMouse.edgeDragging,rasterCanvas.showingAuto].join("|")
                     onPolygonViewKeyChanged:polygonTimer.restart()
-                    Timer {id:polygonTimer;interval:60
-                        onTriggered:{if(!root.workspaceMode||!root.appState.rasterUrl)return
-                            backend.requestPolygonVectors((viewport.contentX-rasterCanvas.x)/viewport.zoom,(viewport.contentY-rasterCanvas.y)/viewport.zoom,viewport.width/viewport.zoom,viewport.height/viewport.zoom,viewport.zoom,rasterCanvas.showingAuto)}
+                    function refreshPolygonVectors(){
+                        if(!root.workspaceMode||!root.appState.rasterUrl)return
+                        backend.requestPolygonVectors((contentX-rasterCanvas.x)/zoom,(contentY-rasterCanvas.y)/zoom,width/zoom,height/zoom,zoom,rasterCanvas.showingAuto)
                     }
+                    Timer {id:polygonTimer;interval:60;onTriggered:viewport.refreshPolygonVectors()}
                     onZoomChanged: { if(!fitting)fitMode=false;basemapTimer.restart() }
                     onContentXChanged: {if(!fitting)fitMode=false;basemapTimer.restart()}
                     onContentYChanged: {if(!fitting)fitMode=false;basemapTimer.restart()}
@@ -1408,7 +1748,7 @@ ApplicationWindow {
                     property point freePanOrigin
                     property real freePanX:0
                     property real freePanY:0
-                    function beginFreePan(point){root.noteCompareGesture();
+                    function beginFreePan(point){
                         freePanOrigin=point;freePanX=frameX-contentX;freePanY=frameY-contentY
                         frameX=freePanX;frameY=freePanY;contentX=0;contentY=0;fitMode=false
                     }
@@ -1417,7 +1757,7 @@ ApplicationWindow {
                     function zoomAtCenter(factor){zoomAtPoint(factor,width/2,height/2)}
                     function zoomAtPoint(factor,sx,sy){
                         var px=(contentX+sx-rasterCanvas.x)/zoom,py=(contentY+sy-rasterCanvas.y)/zoom
-                        zoom=Math.max(.015,Math.min(24,zoom*factor))
+                        zoom=Math.max(.015,Math.min(root.workspaceMode?96:24,zoom*factor))
                         if(root.workspaceMode){
                             frameX=sx-(px+paddingX)*zoom;frameY=sy-(py+paddingY)*zoom;contentX=0;contentY=0
                         }else{
@@ -1425,7 +1765,7 @@ ApplicationWindow {
                             contentY=Math.max(0,Math.min(contentHeight-height,rasterCanvas.y+py*zoom-sy))
                         }
                     }
-                    function handleWheel(wheel,point){root.noteCompareGesture();
+                    function handleWheel(wheel,point){
                         if((wheel.pixelDelta.x||wheel.pixelDelta.y)&&!(wheel.modifiers&Qt.ControlModifier)){
                             if(root.workspaceMode)scrollFreePan(wheel.pixelDelta.x,wheel.pixelDelta.y)
                             else{contentX-=wheel.pixelDelta.x;contentY-=wheel.pixelDelta.y}
@@ -1459,7 +1799,7 @@ ApplicationWindow {
                     Connections { target: backend; function onMapLoaded() { viewport.fit() } }
                     Item {
                         id: rasterCanvas; objectName: "rasterCanvas"
-                        property bool showingAuto: modeTabs.currentIndex === 0 && root.appState.autoReady && showAutoPreview.checked
+                        property bool showingAuto: root.appState.autoReady && !root.appState.autoStale && showAutoPreview.checked
                         width: root.appState.width * viewport.zoom; height: root.appState.height * viewport.zoom
                         x: viewport.paddingX*viewport.zoom + viewport.frameX
                         y: viewport.paddingY*viewport.zoom + viewport.frameY
@@ -1495,7 +1835,9 @@ ApplicationWindow {
                                 }
                             }
                         }
-                        Image { objectName: "polygonOverlay"; anchors.fill: parent; source: parent.showingAuto ? root.appState.autoPreviewUrl : root.appState.geometryReady && root.appState.geometryPreviewVisible!==false ? root.appState.editPreviewUrl : root.appState.overlayUrl; visible: !root.originalOnly && !root.appState.areaDraftRasterUrl && (mapMouse.direct || overlayVisible.checked || (root.appState.geometryReady && root.appState.geometryPreviewVisible!==false)); opacity: mapMouse.direct ? Math.max(.4,opacitySlider.value) : opacitySlider.value; cache: false; smooth: false }
+                        Image { objectName: "polygonOverlay"; anchors.fill: parent; source: parent.showingAuto ? root.appState.autoPreviewUrl : root.appState.geometryReady && root.appState.geometryPreviewVisible!==false ? root.appState.editPreviewUrl : root.appState.overlayUrl; visible: !root.originalOnly && !root.appState.areaDraftRasterUrl &&
+                                !(root.workspaceMode && editTool.currentIndex===5 && (mapMouse.edgeDragging || mapMouse.edgeFinishing)) &&
+                                (mapMouse.direct || overlayVisible.checked || (root.appState.geometryReady && root.appState.geometryPreviewVisible!==false)); opacity: mapMouse.direct ? Math.max(.4,opacitySlider.value) : opacitySlider.value; cache: false; smooth: false }
                         Image { anchors.fill: parent; source: modeTabs.currentIndex === 2 && root.appState.geometryReady ? root.appState.editSelectionUrl : root.appState.selectionUrl; visible: !root.workspaceMode && !root.originalOnly && !parent.showingAuto && !root.appState.areaDraftRasterUrl; cache: false; smooth: false }
                         Canvas {id:polygonCanvas;objectName:"polygonVectorCanvas";width:viewport.width;height:viewport.height
                             x:viewport.contentX-parent.x;y:viewport.contentY-parent.y
@@ -1514,7 +1856,6 @@ ApplicationWindow {
                                 paths.forEach(function(row){if(!row.selected||rasterCanvas.showingAuto)return;path(row);ctx.strokeStyle="white";ctx.lineWidth=(root.appState.editStrokeWidth||1.4)+1.6;ctx.stroke();ctx.strokeStyle="#0066ff";ctx.lineWidth=root.appState.editStrokeWidth||1.4;ctx.stroke()})
                             }
                         }
-                        Image { anchors.fill: parent; source: root.appState.hintUrl; visible: !root.originalOnly && modeTabs.currentIndex !== 2 && !parent.showingAuto && !root.appState.areaDraftRasterUrl; cache: false; smooth: false }
                         Image {anchors.fill:parent;source:root.appState.linesUrl||"";visible:root.workspaceMode&&!root.originalOnly&&root.appState.lineVisible!==false;cache:false;smooth:true}
                         Image {anchors.fill:parent;source:root.appState.linePreviewUrl||"";visible:root.workspaceMode&&!root.originalOnly;cache:false;smooth:true}
 
@@ -1536,7 +1877,23 @@ ApplicationWindow {
                                     ctx.strokeStyle="#356ac3";ctx.lineWidth=2;ctx.stroke()
                                 }
                                 if(!mapMouse.lineDragging)(root.appState.lineSelectionPaths||[]).forEach(function(path){strokePath(path,true)})
+                                if(mapMouse.lineDrawing)pts=mapMouse.draftPreview(pts)
                                 strokePath(pts,mapMouse.lineDragging)
+                                if(mapMouse.lineDrawing)pts.forEach(function(point,i){
+                                    var focused=i===mapMouse.hoveredDraft||i===mapMouse.draftIndex
+                                    ctx.beginPath();ctx.arc(point.x*viewport.zoom,point.y*viewport.zoom,focused?5.5:4,0,Math.PI*2)
+                                    ctx.fillStyle=focused?"#dceaff":"white";ctx.fill();ctx.lineWidth=1.6;ctx.stroke()
+                                })
+                                var extension=root.appState.lineEndPreview||{}
+                                if(root.appState.lineTool==="extend" && extension.start){
+                                    var a=extension.start,b=extension.target
+                                    ctx.lineWidth=2;ctx.strokeStyle="#138673";ctx.fillStyle="#ffffff"
+                                    if(b && b.x!==undefined){
+                                        ctx.beginPath();ctx.setLineDash([5,4]);ctx.moveTo(a.x*viewport.zoom,a.y*viewport.zoom);ctx.lineTo(b.x*viewport.zoom,b.y*viewport.zoom);ctx.stroke();ctx.setLineDash([])
+                                        ctx.strokeRect(b.x*viewport.zoom-4,b.y*viewport.zoom-4,8,8)
+                                    }
+                                    ctx.beginPath();ctx.arc(a.x*viewport.zoom,a.y*viewport.zoom,4,0,Math.PI*2);ctx.fill();ctx.stroke()
+                                }
                                 if(mapMouse.frameDragging){ctx.strokeStyle="#356ac3";ctx.fillStyle="#22356ac3";var x=mapMouse.frameStart.x*viewport.zoom,y=mapMouse.frameStart.y*viewport.zoom,w=(mapMouse.frameEnd.x-mapMouse.frameStart.x)*viewport.zoom,h=(mapMouse.frameEnd.y-mapMouse.frameStart.y)*viewport.zoom;ctx.fillRect(x,y,w,h);ctx.strokeRect(x,y,w,h)}
                                 ctx.restore()
                             }
@@ -1557,17 +1914,91 @@ ApplicationWindow {
                             visible: !root.originalOnly && (!!root.appState.areaDraftUrl || areaVisible.checked)
                             cache: false; smooth: false
                         }
-                        Canvas {id:connectionCanvas;objectName:"connectionCanvas"
+                        Canvas {
+                            id:connectionCanvas;objectName:"connectionCanvas"
                             width:viewport.width;height:viewport.height;x:viewport.contentX-parent.x;y:viewport.contentY-parent.y
-                            visible:root.workspaceMode&&!root.viewing&&!root.originalOnly&&editTool.currentIndex===5
+                            visible:root.workspaceMode && !root.originalOnly && (mapMouse.edgePath.length>0||mapMouse.vertexPaths.length>0)
+                            readonly property var live:root.appState.connectionLive||{}
+                            readonly property var request:live.requested||[]
+                            property var lastValid: ({})
+                            readonly property bool geometryAtPointer:request.length===2 &&
+                                Math.hypot(request[0]*viewport.zoom-(mapMouse.dragX-mapMouse.pressX),
+                                           request[1]*viewport.zoom-(mapMouse.dragY-mapMouse.pressY))<3
+                            onLiveChanged: {
+                                if(visible && live.valid){
+                                    lastValid=live
+                                    Qt.callLater(viewport.refreshPolygonVectors)
+                                }
+                                if(visible)requestPaint()
+                            }
                             onWidthChanged:requestPaint();onHeightChanged:requestPaint();onXChanged:requestPaint();onYChanged:requestPaint()
-                            Connections {target:backend;function onChanged(){connectionCanvas.requestPaint()}}
-                            onPaint:{var c=getContext("2d");c.clearRect(0,0,width,height);var live=root.appState.connectionLive||{};var rings=live.areas||[]
-                                c.fillStyle="rgba(53,104,192,0.18)"
-                                for(var p=0;p<rings.length;p++){c.beginPath();for(var r=0;r<rings[p].length;r++){var ring=rings[p][r];for(var n=0;n<ring.length;n++){var v=ring[n];if(n===0)c.moveTo(v.x*viewport.zoom-x,v.y*viewport.zoom-y);else c.lineTo(v.x*viewport.zoom-x,v.y*viewport.zoom-y)}c.closePath()}c.fill()}
-                                var arc=live.valid?live.arc:root.appState.connectionPoints||[];c.strokeStyle=live.snapped?"#158565":"#3568c0";c.lineWidth=root.appState.editStrokeWidth||1.4
-                                c.beginPath();for(var i=0;i<arc.length;i++){var q=arc[i];if(i===0)c.moveTo(q.x*viewport.zoom-x,q.y*viewport.zoom-y);else c.lineTo(q.x*viewport.zoom-x,q.y*viewport.zoom-y)}c.stroke()
-                                if(root.appState.connectionStage>0&&arc.length){var ends=[arc[0],arc[arc.length-1]];for(var j=0;j<ends.length;j++){var pt=ends[j];c.beginPath();c.arc(pt.x*viewport.zoom-x,pt.y*viewport.zoom-y,4,0,2*Math.PI);c.stroke()}}
+                            onPaint: {
+                                var ctx=getContext("2d");ctx.clearRect(0,0,width,height)
+                                if(!mapMouse.edgePath.length&&!mapMouse.vertexPaths.length)return
+                                var scale=viewport.zoom, dx=mapMouse.dragX-mapMouse.pressX, dy=mapMouse.dragY-mapMouse.pressY
+                                var current=geometryAtPointer
+                                function path(points){
+                                    for(var i=0;i<points.length;i++){
+                                        var p=points[i], px=p.x*scale-x,py=p.y*scale-y
+                                        if(i===0||p.start)ctx.moveTo(px,py);else ctx.lineTo(px,py)
+                                    }
+                                }
+                                function stroke(points,color,weight,dash){
+                                    if(!points.length)return
+                                    ctx.beginPath();path(points);ctx.lineWidth=weight;ctx.strokeStyle=color
+                                    ctx.setLineDash(dash);ctx.stroke();ctx.setLineDash([])
+                                }
+                                var confirmed=current&&live.valid&&
+                                    ((live.arc||[]).length>0||(live.paths||[]).length>0||(live.sharedArcs||[]).length>0)
+                                function shifted(points){
+                                    return points.map(p=>({x:p.x+dx/scale*p.weight,y:p.y+dy/scale*p.weight,start:p.start}))
+                                }
+                                var nodes=confirmed?live.arc:shifted(mapMouse.edgePath)
+                                var thickness=root.appState.editStrokeWidth||1.4
+                                ctx.lineCap="round";ctx.lineJoin="round"
+                                if(mapMouse.vertexPaths.length){
+                                    if(!confirmed)for(var held of (lastValid.paths||[]))stroke(held,"#627991",thickness,[])
+                                    var guides=confirmed?live.paths:mapMouse.vertexPaths.map(shifted)
+                                    for(var guide of (guides||[])){
+                                        stroke(guide,"#ffffff",thickness+2,[])
+                                        stroke(guide,current&&!live.valid?"#aa3544":"#3568c0",thickness,confirmed?[]:[5,3])
+                                    }
+                                }else if(confirmed){
+                                    ctx.fillStyle="rgba(21,133,101,0.18)"
+                                    for(var area of (live.areas||[])){
+                                        ctx.beginPath();for(var ring of area){path(ring);ctx.closePath()}ctx.fill()
+                                    }
+                                    stroke(live.arc,"#ffffff",thickness+2,[])
+                                    stroke(live.arc,live.limited?"#a06a26":"#3568c0",thickness,[])
+                                    for(var part of (live.paths||[])){
+                                        stroke(part,"#ffffff",thickness+2,[])
+                                        stroke(part,"#3568c0",thickness,[])
+                                    }
+                                    for(var shared of (live.sharedArcs||[])){
+                                        stroke(shared,"#ffffff",thickness+4,[])
+                                        stroke(shared,"#16836b",thickness+2,[])
+                                    }
+                                } else if(current && !live.valid && lastValid.valid) {
+                                    stroke(lastValid.arc,"#ffffff",thickness+2,[])
+                                    stroke(lastValid.arc,"#a06a26",thickness,[])
+                                    for(var prior of (lastValid.paths||[]))stroke(prior,"#a06a26",thickness,[])
+                                    for(var retained of (lastValid.sharedArcs||[]))stroke(retained,"#538d7d",thickness+1,[])
+                                    nodes=[]
+                                } else {
+                                    stroke(nodes,"#ffffff",thickness+1.6,[])
+                                    stroke(nodes,current&&!live.valid?"#aa3544":"#395b9b",Math.max(1.3,thickness),[5,3])
+                                }
+                                var priorX=-1000,priorY=-1000
+                                ctx.fillStyle="white";ctx.strokeStyle="#3568c0";ctx.lineWidth=1
+                                for(var p of nodes){
+                                    var vx=p.x*scale-x,vy=p.y*scale-y
+                                    if(Math.hypot(vx-priorX,vy-priorY)<7)continue
+                                    ctx.beginPath();ctx.arc(vx,vy,2.4,0,Math.PI*2);ctx.fill();ctx.stroke();priorX=vx;priorY=vy
+                                }
+                                // The pointer is visible immediately even before topology has finished.
+                                var mx=mapMouse.dragX-x,my=mapMouse.dragY-y
+                                ctx.strokeStyle=current&&(live.limited||!live.valid)?"#b94d48":"#415579"
+                                ctx.lineWidth=1.6;ctx.strokeRect(mx-4,my-4,8,8)
                             }
                         }
                         Canvas {
@@ -1584,7 +2015,7 @@ ApplicationWindow {
                                 if (mapMouse.direct) {
                                     ctx.strokeStyle="#e52c7a"; ctx.lineWidth=root.appState.editStrokeWidth||1.4
                                     if (mapMouse.edgeDragging) {
-                                        if(root.workspaceMode&&root.appState.boundaryMode==="connect"&&(root.appState.connectionLive||{}).valid)return
+                                        if(root.workspaceMode)return
                                         ctx.beginPath()
                                         for (var n=0; n<mapMouse.edgePath.length; n++) {
                                             var node=mapMouse.edgePath[n]
@@ -1599,16 +2030,57 @@ ApplicationWindow {
                                     } else if (mapMouse.snap.x!==undefined) {
                                         ctx.beginPath(); ctx.arc(mapMouse.snap.x*viewport.zoom-x,mapMouse.snap.y*viewport.zoom-y,5,0,2*Math.PI); ctx.stroke()
                                     }
+                                    ctx.fillStyle="#ffffff"
+                                    var shown=[]
+                                    for(var v=0;v<(mapMouse.snap.nodes||[]).length;v++){
+                                        var node=mapMouse.snap.nodes[v],px=node.x*viewport.zoom-x,py=node.y*viewport.zoom-y
+                                        if(shown.some(p=>Math.hypot(p[0]-px,p[1]-py)<7))continue
+                                        ctx.beginPath();ctx.arc(px,py,2.5,0,Math.PI*2);ctx.fill();ctx.stroke();shown.push([px,py])
+                                    }
                                     return
                                 }
-                                if (mapMouse.lassoDragging && mapMouse.lassoPoints.length) {
+                                if ((mapMouse.lassoDragging || mapMouse.selectingVertices) && mapMouse.lassoPoints.length) {
                                     var lasso=mapMouse.lassoPoints
                                     ctx.beginPath(); ctx.moveTo(lasso[0][0]*viewport.zoom-x,lasso[0][1]*viewport.zoom-y)
                                     for(var k=1;k<lasso.length;k++)ctx.lineTo(lasso[k][0]*viewport.zoom-x,lasso[k][1]*viewport.zoom-y)
                                     ctx.closePath();ctx.fillStyle="rgba(0,110,210,0.12)";ctx.fill()
                                     ctx.strokeStyle="#006eff";ctx.lineWidth=2;ctx.stroke()
                                 }
-                                var points = editTool.currentIndex === 4 ? root.appState.vertexPoints : root.appState.editPoints
+                                var marker=mapMouse.toolSnap||{}
+                                if(root.capturesSnap && marker.x!==undefined){
+                                    ctx.strokeStyle="#138673";ctx.lineWidth=2
+                                    var sx=marker.x*viewport.zoom-x, sy=marker.y*viewport.zoom-y
+                                    if(marker.kind==="vertex" || marker.kind==="intersection")ctx.strokeRect(sx-4,sy-4,8,8)
+                                    else{ctx.beginPath();ctx.arc(sx,sy,4,0,Math.PI*2);ctx.stroke()}
+                                }
+                                if(root.vertexTools && root.appState.vertexMode!=="drag"){
+                                    var candidates=marker.nodes||[], shown=[]
+                                    ctx.strokeStyle=root.appState.vertexMode==="erase"?"#c83b53":"#356ac3";ctx.lineWidth=1.5
+                                    ctx.fillStyle="white"
+                                    for(var point of candidates){
+                                        var px=point.x*viewport.zoom-x,py=point.y*viewport.zoom-y
+                                        if(shown.some(p=>Math.hypot(p[0]-px,p[1]-py)<7))continue
+                                        ctx.beginPath();ctx.arc(px,py,point.distance*viewport.zoom<=8?3.5:2.4,0,Math.PI*2);ctx.fill();ctx.stroke();shown.push([px,py])
+                                    }
+                                    var marks=root.appState.vertexMarks||[]
+                                    var erasing=root.appState.vertexMode==="erase"
+                                    ctx.fillStyle=erasing?"#c1203d":"#356ac3"
+                                    for(var m=0;m<marks.length;m++){
+                                        var mx=marks[m].x*viewport.zoom-x+(mapMouse.movingVertices?mapMouse.dragX-mapMouse.pressX:0)
+                                        var my=marks[m].y*viewport.zoom-y+(mapMouse.movingVertices?mapMouse.dragY-mapMouse.pressY:0)
+                                        if(mx < -8 || my < -8 || mx > width+8 || my > height+8)continue
+                                        if(erasing){
+                                            ctx.beginPath();ctx.moveTo(mx-4.5,my-4.5);ctx.lineTo(mx+4.5,my+4.5);ctx.moveTo(mx-4.5,my+4.5);ctx.lineTo(mx+4.5,my-4.5)
+                                            ctx.strokeStyle="#ffffff";ctx.lineWidth=5;ctx.stroke()
+                                            ctx.strokeStyle="#c1203d";ctx.lineWidth=2.6;ctx.stroke()
+                                        }else{
+                                            ctx.strokeStyle="#ffffff";ctx.lineWidth=2
+                                            ctx.fillRect(mx-4,my-4,8,8);ctx.strokeRect(mx-4,my-4,8,8)
+                                        }
+                                    }
+                                    return
+                                }
+                                var points = editTool.currentIndex === 4 ? root.appState.vertexPoints : mapMouse.draftPreview(root.appState.editPoints)
                                 ctx.strokeStyle = editTool.currentIndex === 4 ? "#356ac3" : "#ed2f8c"; ctx.lineWidth = 2
                                 if (points.length && editTool.currentIndex !== 4) {
                                     ctx.beginPath(); ctx.moveTo(points[0].x * viewport.zoom-x, points[0].y * viewport.zoom-y)
@@ -1621,8 +2093,9 @@ ApplicationWindow {
                                 for (var j=0; j<points.length; j++) {
                                     var px = points[j].x * viewport.zoom-x; var py = points[j].y * viewport.zoom-y
                                     if (px < -5 || py < -5 || px > width+5 || py > height+5) continue
-                                    ctx.beginPath(); ctx.arc(px,py,4,0,Math.PI*2)
-                                    ctx.fillStyle = "white"; ctx.fill(); ctx.stroke()
+                                    var focused=j===mapMouse.hoveredDraft||j===mapMouse.draftIndex
+                                    ctx.beginPath(); ctx.arc(px,py,focused?5.5:4,0,Math.PI*2)
+                                    ctx.fillStyle = focused?"#ffeaf1":"white"; ctx.fill(); ctx.stroke()
                                 }
                                 if (mapMouse.vertexDragging && root.appState.vertexSource.x !== undefined) {
                                     ctx.strokeStyle = "#ed2f8c"; ctx.beginPath()
@@ -1635,7 +2108,7 @@ ApplicationWindow {
                         MouseArea {
                             id: mapMouse; objectName: "mapMouse"
                             anchors.fill: parent
-                            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                            acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
                             readonly property bool lassoMode: !root.lineEditing && !root.layoutFrameMode && !root.viewing && !root.originalOnly && modeTabs.currentIndex===2 && editTool.currentIndex===0 && lassoToggle.checked && !parent.showingAuto
                             property bool lassoDragging: false
                             property var lassoPoints: []
@@ -1651,24 +2124,101 @@ ApplicationWindow {
                             property real panContentY: 0
                             onLassoModeChanged: { if (!lassoMode) { lassoDragging=false;lassoPoints=[];editCanvas.requestPaint() } }
                             property bool vertexDragging: false
+                            property int draftIndex: -1
+                            property int hoveredDraft: -1
+                            property var draftPosition: ({})
+                            property bool draftMoved: false
+                            property bool draftClickConsumed: false
+                            readonly property bool lineDrawing: root.lineEditing && root.appState.lineTool==="draw"
+                            readonly property bool draftEnabled: !root.originalOnly && !root.viewing && !root.appState.busy &&
+                                (lineDrawing || !parent.showingAuto && !root.appState.polygonsLocked && (root.polygonCut || root.polygonDraw))
+                            readonly property var draftPoints: lineDrawing ? (root.appState.lineDraft||[]) : root.appState.editPoints
+                            function draftHit(x,y,includeAnchor=false){
+                                if(!draftEnabled)return -1
+                                var best=-1, threshold=7
+                                for(var i=0;i<draftPoints.length;++i){
+                                    if(!includeAnchor && lineDrawing && i===0 && root.appState.lineContinuing)continue
+                                    var p=draftPoints[i]
+                                    var distance=Math.hypot(p.x*viewport.zoom-x,p.y*viewport.zoom-y)
+                                    if(distance<threshold){best=i;threshold=distance}
+                                }
+                                return best
+                            }
+                            function draftPreview(points){
+                                if(draftIndex<0||!draftMoved||draftIndex>=points.length)return points
+                                var preview=points.slice()
+                                preview[draftIndex]=draftPosition
+                                return preview
+                            }
+                            function repaintDraft(){
+                                editCanvas.requestPaint()
+                                lineDraftCanvas.requestPaint()
+                            }
+                            function moveDraft(x,y){
+                                var source=draftPoints[draftIndex]
+                                if(!source)return
+                                var px=source.x+(x-pressX)/viewport.zoom,py=source.y+(y-pressY)/viewport.zoom
+                                var node=root.capturesSnap?
+                                    backend.snapEditPoint(px,py,(root.appState.snapRadius||8)/viewport.zoom,root.appState.snapType):{}
+                                draftPosition=node.x===undefined?{x:px,y:py}:node
+                                draftMoved=true
+                                repaintDraft()
+                            }
+                            onDraftEnabledChanged: if(!draftEnabled && draftIndex>=0){draftIndex=-1;repaintDraft()}
                             property real dragX: 0
                             property real dragY: 0
                             property real pressX: 0
                             property real pressY: 0
-                            readonly property bool direct: !root.lineEditing && !root.layoutFrameMode && !root.appState.polygonsLocked && !root.viewing && !root.originalOnly && modeTabs.currentIndex===2 && editTool.currentIndex===5
+                            readonly property bool direct: !root.lineEditing && !root.layoutFrameMode && !root.appState.polygonsLocked && !root.pickingDrawGroup && !root.viewing && !root.originalOnly && modeTabs.currentIndex===2 && (editTool.currentIndex===5 || root.vertexTools && root.appState.vertexMode==="drag")
                             property var edgePath: []
-                            readonly property bool edgeDragging: edgePath.length>0
+                            property var vertexPaths: []
+                            property var markedPress: ({})
+                            property bool edgeFinishing: false
+                            readonly property bool edgeDragging: (edgePath.length>0||vertexPaths.length>0) && !edgeFinishing
+                            readonly property bool vertexGestureEnabled: root.vertexTools && !root.viewing && !root.originalOnly &&
+                                !root.appState.polygonsLocked && !root.appState.geometryReady && !rasterCanvas.showingAuto
                             property var snap: ({})
-                            hoverEnabled: direct
+                            property var toolSnap: ({})
+                            property bool vertexBrush: false
+                            readonly property bool movingVertices: vertexPaths.length>0
+                            property bool selectingVertices: false
+                            property real brushX: 0
+                            property real brushY: 0
+                            hoverEnabled: draftEnabled || direct || root.capturesSnap || root.vertexTools || root.lineEditing && root.appState.lineTool==="extend"
                             Timer {id:connectionTimer;interval:60;onTriggered:{if(mapMouse.edgeDragging)backend.previewBoundaryConnection((mapMouse.dragX-mapMouse.pressX)/viewport.zoom,(mapMouse.dragY-mapMouse.pressY)/viewport.zoom,8/viewport.zoom)}}
                             function clearEdge() {
-                                connectionTimer.stop();edgePath=[]; snap={}; backend.cancelEdgeDrag(); editCanvas.requestPaint()
+                                connectionTimer.stop();edgeFinishing=false;edgePath=[];vertexPaths=[];markedPress={};snap={}
+                                connectionCanvas.lastValid={}
+                                backend.cancelEdgeDrag();editCanvas.requestPaint();connectionCanvas.requestPaint()
                             }
-                            onDirectChanged: { if (!direct) clearEdge() }
-                            onExited: { snap={}; editCanvas.requestPaint() }
-                            preventStealing: direct || vertexDragging || lassoMode || panning
-                            onPressed: function(mouse) {root.noteCompareGesture();
+                            function completeEdgePreview() {
+                                if(!edgeFinishing || root.appState.busy)return
+                                viewport.refreshPolygonVectors()
+                                clearEdge()
+                            }
+                            function abortEditGesture() {
+                                if(draftIndex>=0){draftIndex=-1;draftMoved=false;repaintDraft();return true}
+                                if(edgeDragging){clearEdge();return true}
+                                if(vertexBrush){vertexBrush=false;backend.finishVertexBrush(false);editCanvas.requestPaint();return true}
+                                if(selectingVertices || markedPress.x!==undefined){
+                                    selectingVertices=false;markedPress={};lassoPoints=[];editCanvas.requestPaint();return true
+                                }
+                                return false
+                            }
+                            onDirectChanged: { if (!direct && editTool.currentIndex!==4 && edgeDragging) clearEdge() }
+                            onVertexGestureEnabledChanged: {if(!vertexGestureEnabled)abortEditGesture()}
+                            Connections {target:root
+                                function onOriginalOnlyChanged(){if(root.originalOnly)mapMouse.abortEditGesture()}
+                                function onViewingChanged(){if(root.viewing)mapMouse.abortEditGesture()}
+                            }
+                            onExited: { snap={};toolSnap={};hoveredDraft=-1;repaintDraft() }
+                            preventStealing: draftIndex>=0 || direct || vertexDragging || lassoMode || panning || vertexBrush || selectingVertices || movingVertices
+                            onPressed: function(mouse) {
+                                if(edgeFinishing){mouse.accepted=false;return}
+                                if(mouse.button===Qt.RightButton)return
                                 panMoved=false
+                                draftClickConsumed=false
+                                if(mouse.button===Qt.LeftButton)root.lastToolPoint=mapToItem(viewport,mouse.x,mouse.y)
                                 if(root.workspaceMode&&(root.lineSampleType||root.appState.groupMatching===true||root.viewing||root.originalOnly||mouse.button===Qt.MiddleButton)){
                                     panning=true;viewport.beginFreePan(mapToItem(viewport,mouse.x,mouse.y));return
                                 }
@@ -1677,6 +2227,13 @@ ApplicationWindow {
                                     panContentX=viewport.contentX;panContentY=viewport.contentY;return
                                 }
                                 if(root.layoutFrameMode && mouse.button===Qt.LeftButton){frameDragging=true;frameStart=Qt.point(mouse.x/viewport.zoom,mouse.y/viewport.zoom);frameEnd=frameStart;lineDraftCanvas.requestPaint();return}
+                                if(mouse.button===Qt.LeftButton && !root.pickingDrawGroup){
+                                    draftIndex=draftHit(mouse.x,mouse.y)
+                                    if(draftIndex>=0){
+                                        pressX=mouse.x;pressY=mouse.y;draftMoved=false;draftClickConsumed=true
+                                        repaintDraft();return
+                                    }
+                                }
                                 if(root.lineEditing){
                                     if(root.appState.lineTool==="drag" || root.appState.lineTool==="vertex"){
                                         pressX=mouse.x;pressY=mouse.y;lineDragging=backend.beginLineDrag(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom)
@@ -1684,7 +2241,26 @@ ApplicationWindow {
                                     return
                                 }
                                 if(root.viewing || root.originalOnly){mouse.accepted=false;return}
-                                if(root.workspaceMode&&root.appState.polygonsLocked){mouse.accepted=false;return}
+                                if(root.workspaceMode&&(root.appState.polygonsLocked||parent.showingAuto)){mouse.accepted=false;return}
+                                if(root.pickingDrawGroup)return
+                                if(root.vertexTools && root.appState.vertexMode!=="drag"){
+                                    pressX=dragX=mouse.x;pressY=dragY=mouse.y
+                                    if(!vertexGestureEnabled)return
+                                    if(root.appState.vertexMode==="erase"){
+                                        vertexBrush=backend.beginVertexBrush();brushX=mouse.x;brushY=mouse.y
+                                        if(vertexBrush)backend.markVertexPoints(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom,false)
+                                    }else{
+                                        var picked=backend.beginMarkedVertexDrag(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom)
+                                        markedPress=picked.point||{}
+                                        connectionCanvas.lastValid={}
+                                        vertexPaths=picked.paths||[]
+                                        selectingVertices=markedPress.x===undefined
+                                        lassoPoints=selectingVertices?[[mouse.x/viewport.zoom,mouse.y/viewport.zoom]]:[]
+                                        if(edgeDragging)viewport.refreshPolygonVectors()
+                                        editCanvas.requestPaint();connectionCanvas.requestPaint()
+                                    }
+                                    return
+                                }
                                 if (lassoMode) {
                                     if (root.appState.busy) return
                                     backend.clearEditLine()
@@ -1693,11 +2269,12 @@ ApplicationWindow {
                                     editCanvas.requestPaint();return
                                 }
                                 if (direct) {
-                                    if(root.workspaceMode&&root.appState.boundaryMode==="span"){backend.connectBoundaryClick(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom);return}
+                                    connectionCanvas.lastValid={}
                                     pressX=dragX=mouse.x; pressY=dragY=mouse.y
                                     edgePath=backend.beginEdgeDrag(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom,singleEdge.checked)
-                                    if (!edgeDragging) mouse.accepted=false
-                                    editCanvas.requestPaint(); return
+                                    if(!edgeDragging)mouse.accepted=false
+                                    else viewport.refreshPolygonVectors()
+                                    editCanvas.requestPaint();connectionCanvas.requestPaint();return
                                 }
                                 if (modeTabs.currentIndex === 2 && editTool.currentIndex === 4) {
                                     pressX = dragX = mouse.x; pressY = dragY = mouse.y
@@ -1705,15 +2282,35 @@ ApplicationWindow {
                                 }
                             }
                             onPositionChanged: function(mouse) {
+                                if(draftIndex>=0){
+                                    if(draftMoved || Math.hypot(mouse.x-pressX,mouse.y-pressY)>3)moveDraft(mouse.x,mouse.y)
+                                    return
+                                }
+                                if(draftEnabled){
+                                    var index=draftHit(mouse.x,mouse.y)
+                                    if(hoveredDraft!==index){hoveredDraft=index;repaintDraft()}
+                                }
                                 if(frameDragging){frameEnd=Qt.point(mouse.x/viewport.zoom,mouse.y/viewport.zoom);lineDraftCanvas.requestPaint();return}
                                 if(lineDragging){dragX=mouse.x;dragY=mouse.y;backend.previewLineDrag((dragX-pressX)/viewport.zoom,(dragY-pressY)/viewport.zoom);return}
                                 if (panning) {
                                     var current=mapToItem(viewport,mouse.x,mouse.y)
-                                    if(root.workspaceMode){if(Math.hypot(current.x-viewport.freePanOrigin.x,current.y-viewport.freePanOrigin.y)>3)panMoved=true;viewport.moveFreePan(current);return}
+                                    if(root.workspaceMode){if(Math.hypot(current.x-viewport.freePanOrigin.x,current.y-viewport.freePanOrigin.y)>3){panMoved=true;root.lastToolPoint=Qt.point(-1000,-1000)}viewport.moveFreePan(current);return}
                                     viewport.contentX=Math.max(0,Math.min(Math.max(0,viewport.contentWidth-viewport.width),panContentX+panOrigin.x-current.x))
                                     viewport.contentY=Math.max(0,Math.min(Math.max(0,viewport.contentHeight-viewport.height),panContentY+panOrigin.y-current.y));return
                                 }
-                                if (lassoDragging) {
+                                if(root.lineEditing && root.appState.lineTool==="extend"){
+                                    backend.previewLineEnd(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom);return
+                                }
+                                if(vertexBrush){
+                                    if(Math.hypot(mouse.x-brushX,mouse.y-brushY)>3){
+                                        backend.markVertexStroke(brushX/viewport.zoom,brushY/viewport.zoom,mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom)
+                                        toolSnap=backend.hoverVertices(mouse.x/viewport.zoom,mouse.y/viewport.zoom,18/viewport.zoom)
+                                        editCanvas.requestPaint()
+                                        brushX=mouse.x;brushY=mouse.y
+                                    }
+                                    return
+                                }
+                                if (lassoDragging || selectingVertices) {
                                     var points=lassoPoints, last=points[points.length-1]
                                     if (Math.hypot(mouse.x-last[0]*viewport.zoom,mouse.y-last[1]*viewport.zoom)>=3) {
                                         if(points.length>=2048)points=points.filter(function(p,i){return i%2===0})
@@ -1722,17 +2319,47 @@ ApplicationWindow {
                                     }
                                     return
                                 }
+                                if(root.capturesSnap){
+                                    toolSnap=backend.snapEditPoint(mouse.x/viewport.zoom,mouse.y/viewport.zoom,(root.appState.snapRadius||8)/viewport.zoom,root.appState.snapType)
+                                    editCanvas.requestPaint()
+                                } else if(root.vertexTools && root.appState.vertexMode!=="drag"){
+                                    toolSnap=backend.hoverVertices(mouse.x/viewport.zoom,mouse.y/viewport.zoom,18/viewport.zoom)
+                                    editCanvas.requestPaint()
+                                }
                                 if (direct && !edgeDragging) {
                                     snap=backend.edgeHover(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom)
                                     editCanvas.requestPaint()
                                 }
-                                if (edgeDragging || vertexDragging) { dragX=mouse.x; dragY=mouse.y; editCanvas.requestPaint();if(root.workspaceMode&&edgeDragging&&root.appState.boundaryMode==="connect"&&!connectionTimer.running)connectionTimer.start() }
+                                if (edgeDragging || vertexDragging) { dragX=mouse.x; dragY=mouse.y; editCanvas.requestPaint();if(root.workspaceMode&&edgeDragging){connectionCanvas.requestPaint();if(!connectionTimer.running)connectionTimer.start()} }
                             }
                             onReleased: function(mouse) {
+                                if(mouse.button===Qt.RightButton)return
+                                if(draftIndex>=0){
+                                    if(draftMoved || Math.hypot(mouse.x-pressX,mouse.y-pressY)>3)moveDraft(mouse.x,mouse.y)
+                                    var index=draftIndex, target=draftPosition, remove=!draftMoved
+                                    draftIndex=-1;draftMoved=false
+                                    if(lineDrawing)backend.changeLineDraftPoint(index,target.x||0,target.y||0,remove)
+                                    else backend.changeDraftPoint(index,target.x||0,target.y||0,remove)
+                                    repaintDraft();return
+                                }
                                 if(panning&&root.workspaceMode){panning=false;return}
                                 if (mouse.button===Qt.MiddleButton) { panning=false;return }
                                 if(frameDragging){frameDragging=false;root.layoutFrameMode=false;backend.setExportFrame(Math.min(frameStart.x,frameEnd.x),Math.min(frameStart.y,frameEnd.y),Math.max(frameStart.x,frameEnd.x),Math.max(frameStart.y,frameEnd.y));lineDraftCanvas.requestPaint();return}
                                 if(lineDragging){lineDragging=false;if(Math.hypot(mouse.x-pressX,mouse.y-pressY)>2)backend.finishLineDrag((mouse.x-pressX)/viewport.zoom,(mouse.y-pressY)/viewport.zoom);else backend.cancelLineDrag();return}
+                                if(vertexBrush){
+                                    backend.markVertexStroke(brushX/viewport.zoom,brushY/viewport.zoom,mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom)
+                                    vertexBrush=false;backend.finishVertexBrush(true);return
+                                }
+                                if(markedPress.x!==undefined && (!movingVertices || Math.hypot(mouse.x-pressX,mouse.y-pressY)<=2)){
+                                    if(Math.hypot(mouse.x-pressX,mouse.y-pressY)<=2)backend.markVertexPoints(markedPress.x,markedPress.y,8/viewport.zoom,true)
+                                    clearEdge();return
+                                }
+                                if(selectingVertices){
+                                    selectingVertices=false
+                                    if(lassoPoints.length>=3)backend.lassoVertices(JSON.stringify(lassoPoints.concat([[mouse.x/viewport.zoom,mouse.y/viewport.zoom]])))
+                                    else if(Math.hypot(mouse.x-pressX,mouse.y-pressY)<=3)backend.markVertexPoints(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom,true)
+                                    lassoPoints=[];editCanvas.requestPaint();return
+                                }
                                 if (lassoDragging) {
                                     if(lassoPoints.length>=3)backend.selectLasso(JSON.stringify(lassoPoints.concat([[mouse.x/viewport.zoom,mouse.y/viewport.zoom]])),lassoAdditive)
                                     else backend.selectForEdit(mouse.x/viewport.zoom,mouse.y/viewport.zoom)
@@ -1740,7 +2367,18 @@ ApplicationWindow {
                                 }
                                 if (edgeDragging) {
                                     var dx=mouse.x-pressX, dy=mouse.y-pressY
-                                    if (Math.hypot(dx,dy)>2) backend.finishEdgeDrag(dx/viewport.zoom,dy/viewport.zoom)
+                                    var travelled=Math.hypot(dx,dy)
+                                    var confirmedNudge=root.workspaceMode&&travelled>=1&&
+                                        connectionCanvas.geometryAtPointer&&connectionCanvas.live.valid
+                                    if (travelled>2 || confirmedNudge) {
+                                        if(root.workspaceMode){
+                                            connectionTimer.stop()
+                                            dragX=mouse.x;dragY=mouse.y;edgeFinishing=true
+                                            connectionCanvas.requestPaint()
+                                        }
+                                        backend.finishEdgeDrag(dx/viewport.zoom,dy/viewport.zoom)
+                                        if(edgeFinishing && root.appState.busy)return
+                                    }
                                     clearEdge(); return
                                 }
                                 if (vertexDragging) {
@@ -1750,25 +2388,52 @@ ApplicationWindow {
                                     vertexDragging=false; editCanvas.requestPaint()
                                 }
                             }
-                            onCanceled: { panning=false;if(lineDragging)backend.clearLineDraft();lineDragging=false;frameDragging=false;lassoDragging=false;lassoPoints=[];clearEdge(); vertexDragging=false; backend.cancelVertexDrag(); editCanvas.requestPaint() }
-                            cursorShape: (root.lineSampleType||root.appState.groupMatching===true)?Qt.CrossCursor:panning ? Qt.ClosedHandCursor : root.viewing || root.originalOnly ? Qt.OpenHandCursor : lassoMode ? Qt.CrossCursor : (modeTabs.currentIndex === 1 && hintMode.currentIndex > 0) || (modeTabs.currentIndex === 2 && editTool.currentIndex > 0) ? Qt.CrossCursor : Qt.ArrowCursor
+                            onCanceled: { panning=false;abortEditGesture();if(lineDragging)backend.clearLineDraft();lineDragging=false;frameDragging=false;lassoDragging=false;lassoPoints=[];if(!edgeFinishing)clearEdge(); vertexDragging=false; backend.cancelVertexDrag(); editCanvas.requestPaint() }
+                            cursorShape: (root.attributeBrushMode||root.lineSampleType||root.appState.groupMatching===true)?Qt.CrossCursor:panning ? Qt.ClosedHandCursor : (draftEnabled && (hoveredDraft>=0 || draftIndex>=0)) ? Qt.SizeAllCursor : root.viewing || root.originalOnly ? Qt.OpenHandCursor : lassoMode ? Qt.CrossCursor : (modeTabs.currentIndex === 2 && editTool.currentIndex > 0) ? Qt.CrossCursor : Qt.ArrowCursor
                             onClicked: function(mouse) {
+                                if(mouse.button===Qt.RightButton){
+                                    var index=draftHit(mouse.x,mouse.y,true)
+                                    if(index>=0){
+                                        if(lineDrawing)backend.changeLineDraftPoint(index,0,0,true)
+                                        else backend.changeDraftPoint(index,0,0,true)
+                                        repaintDraft()
+                                        return
+                                    }
+                                    if(root.vertexTools && root.appState.vertexMode==="erase"){
+                                        backend.unmarkVertex(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom)
+                                        return
+                                    }
+                                    if(!root.originalOnly && !parent.showingAuto && !root.layoutFrameMode &&
+                                            !root.lineSampleType && !root.appState.groupMatching &&
+                                            backend.inspectPolygon(mouse.x/viewport.zoom,mouse.y/viewport.zoom)){
+                                        root.polygonInspector=true;attributeTarget.currentIndex=0
+                                        root.attributesPinned=true
+                                    }
+                                    return
+                                }
+                                if(draftClickConsumed){draftClickConsumed=false;return}
                                 if(panMoved){panMoved=false;return}
                                 if(root.lineSampleType&&mouse.button===Qt.LeftButton){if(backend.sampleWorkspaceLineColor(mouse.x/viewport.zoom,mouse.y/viewport.zoom,root.lineSampleType,root.lineSampleSourceOnly)){root.lineSampleType=0;root.originalOnly=root.lineSampleOriginal;root.openWorkspacePanel("lines")};return}
                                 if(root.appState.groupMatching===true&&mouse.button===Qt.LeftButton){backend.pickMatchingGroup(mouse.x/viewport.zoom,mouse.y/viewport.zoom);return}
                                 if(root.lineEditing){if(root.appState.lineTool!=="drag" && root.appState.lineTool!=="vertex")backend.lineClick(mouse.x/viewport.zoom,mouse.y/viewport.zoom,8/viewport.zoom,!!(mouse.modifiers&(Qt.ShiftModifier|Qt.ControlModifier|Qt.MetaModifier)));return}
                                 if (root.viewing || root.originalOnly || root.layoutFrameMode || mouse.button!==Qt.LeftButton || parent.showingAuto || direct || lassoMode) return
                                 var x = mouse.x / viewport.zoom; var y = mouse.y / viewport.zoom
+                                if(root.pickingDrawGroup){if(backend.pickDrawGroup(x,y))root.pickingDrawGroup=false;return}
+                                if(root.polygonCut){backend.cutClick(x,y,(root.appState.snapRadius||8)/viewport.zoom);return}
+                                if(root.polygonDraw && root.drawSnap){
+                                    var node=backend.snapEditPoint(x,y,(root.appState.snapRadius||8)/viewport.zoom,root.appState.snapType)
+                                    backend.addEditPoint(node.x===undefined?x:node.x,node.y===undefined?y:node.y)
+                                    return
+                                }
+                                if(root.attributeBrushMode){root.brushClick(x,y);return}
                                 if (modeTabs.currentIndex === 2) {
                                     if (editTool.currentIndex === 0) backend.selectForEdit(x,y)
                                     else if (editTool.currentIndex !== 4) backend.addEditPoint(x,y)
                                 }
-                                else if (modeTabs.currentIndex === 1 && hintMode.currentIndex > 0)
-                                    backend.addHint(x,y,hintMode.currentIndex === 1 ? 1 : 0,roiSize.currentValue)
                                 else backend.selectAt(x,y)
                             }
                             onWheel: function(wheel) {
-                                if(vertexDragging||edgeDragging||lineDragging||lassoDragging){wheel.accepted=true;return}
+                                if(draftIndex>=0||vertexDragging||edgeDragging||edgeFinishing||vertexBrush||selectingVertices||lineDragging||lassoDragging){wheel.accepted=true;return}
                                 viewport.handleWheel(wheel,mapToItem(viewport,wheel.x,wheel.y))
                             }
                         }
@@ -1789,7 +2454,7 @@ ApplicationWindow {
                 }
             }
             Rectangle {
-                id: attributesPanel; objectName: "attributesPanel"; visible: root.attributesShown&&!(root.workspaceMode&&root.appState.lineMode)
+                id: attributesPanel; objectName: "attributesPanel"; visible: root.attributesShown&&(!root.appState.lineMode||root.polygonInspector)
                 parent: viewport; anchors.right: parent.right; anchors.top: parent.top; z: 120
                 width: 292; height: Math.min(viewport.height,attributeControls.implicitHeight+attributesHeader.height+36); color: "#ffffff"; border.color: "#dce0e6"
                 MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: function(wheel){wheel.accepted=true} }
@@ -1800,7 +2465,7 @@ ApplicationWindow {
                 property string initialNote: ""
                 property int dataEpoch: root.appState.attributeEpoch || 0
                 property string selectionKey: String(root.appState.selection.object_id || 0)+JSON.stringify(root.appState.editSelected)
-                property string scopeSpec: JSON.stringify({mode:["selected","group","filtered"][attributeTarget.currentIndex],group:attributeGroup.currentIndex,
+                property string scopeSpec: JSON.stringify({mode:["selected","group","filtered"][attributeTarget.currentIndex],group:attributeGroup.currentValue||0,
                     query:attributeQuery.text,review:["all","unreviewed","accepted","edited"][attributeReview.currentIndex],missing:attributeMissing.checked})
                 function refreshScope() {
                     if(!noteField)return
@@ -1836,8 +2501,10 @@ ApplicationWindow {
                     anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
                     anchors.top: attributesHeader.bottom; anchors.leftMargin: 12; anchors.rightMargin: 12; anchors.bottomMargin: 12; anchors.topMargin: 6; spacing: 8
                     ComboBox { implicitHeight: 34; id: attributeTarget; objectName: "attributeTarget"; Layout.fillWidth: true; model: ["Выделенные объекты","Группа","По фильтру"] }
-                    ComboBox { implicitHeight: 34; id: attributeGroup; objectName: "attributeGroup"; Layout.fillWidth: true
-                        visible: attributeTarget.currentIndex>0; model: [attributeTarget.currentIndex===2 ? "Все группы" : "Выберите группу"].concat(root.groupNames) }
+                    GroupPicker {implicitHeight:34;id:attributeGroup;objectName:"attributeGroup";Layout.fillWidth:true
+                        visible:attributeTarget.currentIndex>0;model:root.scopedGroupChoices
+                        emptyLabel:attributeTarget.currentIndex===2?"Все группы":"Выберите группу"
+                        description:"Выбрать группу для заполнения атрибутов"}
                     TextField { implicitHeight: 34; id: attributeQuery; objectName: "attributeQuery"; visible: attributeTarget.currentIndex===2; Layout.fillWidth: true; placeholderText: "Поиск по атрибутам" }
                     ComboBox { implicitHeight: 34; id: attributeReview; objectName: "attributeReview"; visible: attributeTarget.currentIndex===2; Layout.fillWidth: true; model:["Все состояния","Не проверен","Принят","Изменён вручную"] }
                     CheckBox { implicitHeight: 30; id: attributeMissing; visible: attributeTarget.currentIndex===2; text: "Без обязательных значений" }
@@ -1861,9 +2528,10 @@ ApplicationWindow {
                     }
                     Label {visible:root.workspaceMode && !!root.appState.selectionMeasurement;text:root.appState.selectionMeasurement||"";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#566273";font.pixelSize:11}
                     RowLayout {visible:root.workspaceMode&&!!root.appState.selection.object_id;Layout.fillWidth:true
-                        ComboBox {objectName:"objectGroupChoice";Layout.fillWidth:true;implicitHeight:34;model:root.appState.projectClasses||[];textRole:"name";valueRole:"id"
-                            currentIndex:model.findIndex(function(c){return c.id===root.appState.selection.class_id});enabled:!root.appState.busy&&!root.appState.polygonsLocked
-                            displayText:currentIndex>=0?"Группа "+model[currentIndex].id+" · "+currentText:"Выберите группу"
+                        GroupPicker {objectName:"objectGroupChoice";Layout.fillWidth:true;implicitHeight:34;model:root.groupChoices
+                            currentIndex:model.findIndex(c=>c.id===root.appState.selection.class_id)
+                            enabled:!root.appState.busy&&!root.appState.polygonsLocked
+                            description:"Перенести выбранный полигон или выделенные полигоны в другую группу"
                             onActivated:backend.setObjectsGroup(currentValue)}
                         ActionButton {text:"+";description:"Создать группу полигонов";onClicked:root.openWorkspacePanel("newGroup")}
                     }
@@ -1895,12 +2563,52 @@ ApplicationWindow {
         ProgressBar { Layout.fillWidth: true; Layout.preferredHeight: root.appState.busy ? 3 : 0; visible: root.appState.busy; indeterminate: true }
         Rectangle {
             Layout.fillWidth: true; height: 26; color: root.appState.error ? "#fbe4de" : "#ffffff"
-            Label { anchors.left: parent.left; anchors.right: autosaveLabel.left; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.margins: 12; verticalAlignment: Text.AlignVCenter; text: (root.appState.dirty ? "●  " : "") + root.appState.status; elide: Text.ElideMiddle; color: root.appState.error ? "#a43725" : "#566273"; font.pixelSize: 12 }
-            Label { id: autosaveLabel; anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
-                text: root.appState.autosaveStatus; color: "#687383"; font.pixelSize: 11 }
+            Label { anchors.left: parent.left; anchors.right: statusActions.left; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.margins: 12; verticalAlignment: Text.AlignVCenter; objectName:"mapStatus"; text:root.mapStatusText(); elide: Text.ElideRight; color: root.appState.error ? "#a43725" : "#566273"; font.pixelSize: 12 }
+            RowLayout {
+                id:statusActions;anchors.right:parent.right;anchors.rightMargin:12;anchors.verticalCenter:parent.verticalCenter;spacing:7
+                Label {
+                    visible:root.canAutoOpenUpdate
+                    text:"Установщик откроется автоматически"
+                    color:"#315887";font.pixelSize:11
+                }
+                ActionButton {
+                    objectName:"installReadyUpdate"
+                    visible:root.appState.updateState==="ready"||root.appState.updateState==="error"&&!!root.appState.updateVersion
+                    enabled:!root.appState.busy&&!root.modalOpen
+                    text:root.appState.updateState==="ready"?"Обновить до "+root.appState.updateVersion:"Обновление"
+                    description:root.appState.updateState==="ready"?"Открыть установщик GeoTrace":(root.appState.updateMessage||"")
+                    topPadding:0;bottomPadding:0;implicitHeight:22
+                    onClicked:{
+                        if(root.appState.updateState==="ready")root.request("installUpdate")
+                        else root.openWorkspacePanel("updates")
+                    }
+                }
+                ActionButton {
+                    objectName:"deferReadyUpdate"
+                    visible:root.canAutoOpenUpdate
+                    text:"Позже";description:"Оставить загруженный установщик для ручного запуска"
+                    topPadding:0;bottomPadding:0;implicitHeight:22
+                    onClicked:backend.deferUpdate()
+                }
+                Label {
+                    text:root.appState.rasterUrl ? root.appState.autosaveStatus : ""
+                    color:root.appState.autosaveError ? "#a43725" : "#687383";font.pixelSize:11
+                    ToolTip.visible:autosaveHover.hovered&&!!root.appState.autosaveError
+                    ToolTip.delay:450
+                    ToolTip.text:root.appState.autosaveError||""
+                    HoverHandler {id:autosaveHover}
+                }
+            }
         }
     }
-    Shortcut {sequences:["Ctrl+K","Meta+K"];enabled:root.workspaceMode && !root.appState.busy;onActivated:root.openWorkspacePanel("search")}
+    Shortcut {sequences:["Ctrl+K","Meta+K"];enabled:root.workspaceMode && !root.appState.busy && !root.autosavePaused && !polygonDialog.visible;onActivated:root.openWorkspacePanel("search")}
+    Connections {target:root.workspaceMode?backend:null
+        function onUpdateInstallerOpened() {root.closingConfirmed=true;root.close()}
+        function onWorkspacePanelRequested(name) {
+            if(name==="review") {root.reviewOpen=true;backend.nextReviewSite()}
+            else root.openWorkspacePanel(name)
+        }
+    }
     Loader {id:workspaceOverlay;anchors.fill:parent;active:root.workspaceMode
         sourceComponent:Component {WorkspacePanels {controller:backend;appRoot:root
             onLineColourRequested:function(identity){
@@ -1924,8 +2632,94 @@ ApplicationWindow {
     }
     Label {parent:viewport;anchors.top:parent.top;anchors.horizontalCenter:parent.horizontalCenter;anchors.topMargin:8;z:140;visible:root.lineSampleType>0
         text:"Пипетка · укажите цвет на исходной карте · Esc — отмена";color:"#263445";padding:10;background:Rectangle {color:"white";border.color:"#cbd4e1";radius:4}}
-    Rectangle {parent:viewport;anchors.fill:parent;color:"#f3f5f8";visible:root.workspaceMode&&!root.appState.rasterUrl;z:80
-        ColumnLayout {anchors.centerIn:parent;width:Math.min(510,parent.width-60);spacing:14
+    TutorialGuide {
+        id: tutorialGuide
+        parent: viewport
+        appState: root.appState
+        property var mapPin: ({})
+        readonly property bool running: !!root.appState.tutorialActive
+        visible: root.workspaceMode && running && workspaceTabs.currentIndex===0 &&
+                 !root.modalOpen && !polygonDialog.visible && !projectMenu.visible
+        z: 145
+        width: collapsed ? Math.min(256, parent.width-20) : Math.min(425, parent.width-20)
+        x: root.appState.groupMatching ? parent.width-width-10 :
+            Math.min(root.sidebarOpen ? toolsSidebar.width+10 : 10, parent.width-width-10)
+        y: root.appState.groupMatching ? 10 : Math.max(10, parent.height-height-10)
+        onRunningChanged: {
+            mapPin = {}
+            step = 0
+            collapsed = false
+        }
+        onDismissed: {
+            mapPin = {}
+            backend.endTutorial()
+            viewport.forceActiveFocus()
+        }
+        onStepChangedByUser: {
+            mapPin = {}
+            if (root.appState.groupMatching && lesson.command!=="groups") backend.endGroupMatching()
+            viewport.forceActiveFocus()
+        }
+        onFocusRequested: place => {
+            mapPin = backend.focusTutorialPlace(place)
+            viewport.forceActiveFocus()
+        }
+        onActionRequested: action => {
+            viewport.forceActiveFocus()
+            if (action==="sources") backend.addTutorialSheets()
+            else if (action==="area") backend.addTutorialArea()
+            else if (action==="accept") backend.acceptAuto()
+            else if (action==="lines") root.switchObjectTools(true)
+            else if (action==="select" || action==="boundary" || action==="polygon") {
+                if (root.appState.lineMode) root.switchObjectTools(false)
+                root.chooseTool(action==="boundary" ? 5 : action==="polygon" ? 3 : 0, false)
+            } else if (action==="check") backend.checkSeams()
+            else if (action==="export") saveDialog.open()
+            else root.openWorkspacePanel(action)
+        }
+    }
+    Rectangle {
+        objectName: "tutorialMapPin"
+        parent: rasterCanvas
+        z: 200
+        width: 22; height: 22; radius: 11
+        visible: tutorialGuide.visible && !tutorialGuide.collapsed && tutorialGuide.mapPin.x!==undefined
+        x: (tutorialGuide.mapPin.x || 0)*viewport.zoom-width/2
+        y: (tutorialGuide.mapPin.y || 0)*viewport.zoom-height/2
+        color: "#332679d1"
+        border.color: "#1d5eaa"
+        border.width: 2
+        Rectangle { anchors.centerIn: parent; width: 5; height: 5; radius: 3; color: "#ffffff" }
+    }
+    Rectangle {
+        id:welcomeScreen;objectName:"welcomeScreen";parent:viewport;anchors.fill:parent;color:"#f3f5f8";clip:true;z:80
+        visible:root.workspaceMode&&!root.appState.rasterUrl&&workspaceTabs.currentIndex===0
+        readonly property bool movingContours:visible&&root.visible&&root.visibility!==Window.Minimized
+        Repeater {
+            model: welcomeScreen.visible ? 2 : 0
+            delegate:Image {
+                required property int index
+                objectName:"welcomeContours_"+index
+                x:-parent.width*.10;y:-parent.height*.16
+                width:parent.width*1.22;height:parent.height*1.34;fillMode:Image.PreserveAspectCrop
+                source:"icons/welcome-contours.svg";sourceSize.width:800;sourceSize.height:620
+                asynchronous:true;opacity:index===0?.96:.44
+                mirror:index===1
+                transform:Translate {
+                    id:contourOffset
+                    SequentialAnimation on x {
+                        running:welcomeScreen.movingContours;loops:Animation.Infinite
+                        NumberAnimation {from:index===0?-58:40;to:index===0?58:-40;duration:index===0?6200:8800;easing.type:Easing.InOutSine}
+                        NumberAnimation {from:index===0?58:-40;to:index===0?-58:40;duration:index===0?6200:8800;easing.type:Easing.InOutSine}
+                    }
+                }
+            }
+        }
+        Rectangle {
+            anchors.centerIn:parent;width:welcomeActions.width+40;height:welcomeActions.height+38
+            radius:12;color:"#d9f7f9fc";border.color:"#e2e8f0"
+        }
+        ColumnLayout {id:welcomeActions;anchors.centerIn:parent;width:Math.min(510,parent.width-60);spacing:14
             Label {text:"GeoTrace";font.pixelSize:30;font.bold:true;color:"#252f3d"}
             Label {text:"Проект участка";font.pixelSize:17;color:"#566273"}
             Label {text:"Добавьте контур KML и листы карты. Подготовка цветов выполняется отдельно для каждого полного листа.";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#687383"}
@@ -1933,6 +2727,14 @@ ApplicationWindow {
                 ActionButton {text:"Добавить KML…";enabled:!root.appState.busy;onClicked:root.openWorkspacePanel("kml")}
                 ActionButton {text:"Добавить листы…";enabled:!root.appState.busy;highlighted:true;onClicked:root.openWorkspacePanel("add")}
                 ActionButton {text:"Открыть проект…";enabled:!root.appState.busy;onClicked:root.request("open")}
+            }
+            ActionButton {
+                text:"Обучение";objectName:"startTutorialButton"
+                Layout.alignment:Qt.AlignRight
+                visible:!root.appState.tutorialActive
+                enabled:!root.appState.busy&&!root.appState.areaName
+                description:"Пройти оцифровку и правку на двух учебных листах"
+                onClicked:backend.startTutorial()
             }
             Label {text:root.appState.areaName||"";visible:!!text;color:"#356ac3";Layout.fillWidth:true;elide:Text.ElideRight}
             Label {text:"Последние проекты";visible:(root.appState.recentProjects||[]).length>0;font.bold:true;topPadding:12}

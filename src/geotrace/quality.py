@@ -725,8 +725,12 @@ def analysis_raster(working):
         valid=cv2.resize(working.valid.astype(np.uint8),(original.rgb.shape[1],original.rgb.shape[0]),
                          interpolation=cv2.INTER_NEAREST)>0
         valid=ndimage.binary_dilation(valid,iterations=2)
-        indices=ndimage.distance_transform_edt(~original.valid,return_distances=False,return_indices=True)
-        filled=original.rgb[tuple(indices)]
+        filled = original.rgb
+        needs_fill = valid & ~original.valid
+        if needs_fill.any():
+            indices = ndimage.distance_transform_edt(~original.valid,return_distances=False,return_indices=True)
+            filled = original.rgb.copy()
+            filled[needs_fill] = original.rgb[indices[0][needs_fill],indices[1][needs_fill]]
         note='Исходный TIFF' if factor==1 else 'Анализ ограничен 12 млн пикселей для памяти'
         return replace(original, rgb=filled, valid=valid, area=working.area,
                        source_valid=original.valid if working.area is not None else None, area_name=working.area_name),note
@@ -762,12 +766,18 @@ def to_working(result, working, all_groups=True):
 _cache = None
 
 
-def prepare_job(working, token, folder):
+def release_preparation(token):
+    global _cache
+    if _cache is not None and _cache[0]==token:
+        _cache = None
+
+
+def prepare_job(working, token, folder, detail=None):
     global _cache
     from PIL import Image
     _cache = None
     checkpoint(folder,'Читаю подробное изображение…',1)
-    raster,note=analysis_raster(working)
+    raster,note=detail if detail is not None else analysis_raster(working)
     overview=prepare(working,folder)
     prepared=overview if raster is working else prepare(raster,folder,appearance=overview)
     if overview.grain > 2.5:

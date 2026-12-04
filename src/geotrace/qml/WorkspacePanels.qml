@@ -33,7 +33,7 @@ Item {
         else if(name==="updates") updateDialog.open()
         else if(name==="lines") {controller.endGroupMatching();linesDialog.open()}
         else if(name==="lineFields") lineFieldsDialog.open()
-        else if(name==="lineAttributes") {if(!panels.state.lineMode)controller.setLineMode(true);appRoot.attributesPinned=true}
+        else if(name==="lineAttributes") {if(!panels.state.lineMode)controller.setLineMode(true);appRoot.polygonInspector=false;appRoot.attributesPinned=true}
         else if(name==="summary") summaryDialog.open()
         else if(name==="about") aboutDialog.open()
         else if(name==="search") commandDialog.open()
@@ -42,7 +42,7 @@ Item {
         else if(name==="layout") {layoutWindow.draft=controller.defaultLayout();layoutWindow.show()}
     }
     function editGroup(identity){if(identity>0){stylesDialog.identity=identity;stylesDialog.open()}}
-    readonly property bool modalOpen: sheetsDialog.visible || stylesDialog.visible ||
+    readonly property bool modalOpen: sheetsDialog.visible || digitisingConfirm.visible || batchPaletteDialog.visible || stylesDialog.visible ||
         lineFieldDialog.visible || lineFieldsDialog.visible || summaryDialog.visible || aboutDialog.visible || commandDialog.visible ||
         updateDialog.visible || checkpointDialog.visible || addDialog.visible || kmlDialog.visible || portableDialog.visible
     onModalOpenChanged: controller.pauseAutosave(modalOpen || appRoot.autosavePaused)
@@ -66,7 +66,6 @@ Item {
     }
     component Action: Button {
         id: button
-        onPressed:appRoot.noteCompareGesture()
         implicitHeight: 31; leftPadding: 10; rightPadding: 10; topInset: 0; bottomInset: 0
         hoverEnabled: true
         background: Rectangle {radius:3;color:!button.enabled?"#eef0f3":button.highlighted?"#356ac3":button.hovered?"#e2e8f1":"#f0f2f5"}
@@ -92,16 +91,25 @@ Item {
     function chooseColor(field){styleColorPicker.targetField=field;styleColorPicker.selectedColor=field.text;styleColorPicker.open()}
 
     SurfaceDialog {
-        id:sheetsDialog;objectName:"workspaceSheetsDialog";title:"Листы проекта";height:Math.min(appRoot.height-70,265+Math.min(5,(panels.state.sheets||[]).length)*81)
+        id:sheetsDialog;objectName:"workspaceSheetsDialog";title:"Листы проекта";height:Math.min(appRoot.height-70,435+Math.min(4,(panels.state.sheets||[]).length)*66)
+        onOpened: batchScope.currentIndex=panels.state.batchScope==="full"?1:0
+        readonly property var digitisingModes: [
+            {mode:"auto", title:"Автоматически", action:"Начать обработку",
+             detail:"Подбор палитр, оцифровка и применение результата выполняются автоматически."},
+            {mode:"review", title:"С проверкой палитр", action:"Подготовить палитры",
+             detail:"Программа предложит палитры. Их можно поправить и подтвердить перед расчётом."},
+            {mode:"manual", title:"Ручная подготовка палитр", action:"Открыть список палитр",
+             detail:"Подготовьте палитры нужных листов по очереди и запустите расчёт вручную."}
+        ]
         contentItem:ColumnLayout {
             spacing:12
             RowLayout {
                 Action {text:"Добавить листы…";enabled:!panels.state.busy;onClicked:addDialog.open()}
                 Action {text:"Участок KML…";enabled:!panels.state.busy;onClicked:kmlDialog.open()}
                 Item {Layout.fillWidth:true}
-                Label {text:(panels.state.sheets||[]).length+" листов · EPSG:3857";color:"#687383"}
+                Label {text:(panels.state.sheetCountLabel||"0 листов")+" · EPSG:3857";color:"#687383"}
             }
-            Label {text:"Каждый лист распознаётся целиком. KML ограничивает общий результат участка. В перекрытии приоритет у последнего листа.";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#687383"}
+            Label {text:"В перекрытии приоритет у последнего листа.";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#687383"}
             CheckBox {objectName:"smoothScanSeams";text:"Сглаживать узкие стыки сканов";checked:panels.state.smoothScanSeams!==false;enabled:!panels.state.busy&&(panels.state.sheets||[]).length>1;onClicked:controller.setSmoothScanSeams(checked)
                 ToolTip.visible:hovered;ToolTip.delay:650;ToolTip.text:"Только отображение крайнего ряда пикселей. Координаты и полигоны не меняются."}
             ListView {
@@ -114,7 +122,7 @@ Item {
                         CheckBox {checked:modelData.visible;enabled:!panels.state.busy;onClicked:controller.setSheetVisible(modelData.id,checked);ToolTip.visible:hovered;ToolTip.text:"Видимость исходного листа"}
                         ColumnLayout {Layout.fillWidth:true;spacing:3
                             Label {text:modelData.name;font.bold:true;Layout.fillWidth:true;elide:Text.ElideRight}
-                            Label {text:modelData.processed?modelData.polygons+" полигонов · полный лист":"Оцифровка ещё не выполнена";color:"#687383";font.pixelSize:11}
+                            Label {text:modelData.processed?modelData.polygons+" полигонов":"Оцифровка ещё не выполнена";color:"#687383";font.pixelSize:11}
                         }
                         Action {text:modelData.id===panels.state.activeSheet?"Активный":"Выбрать";enabled:!panels.state.busy;onClicked:controller.activateSheet(modelData.id)}
                         Action {text:"↑";enabled:!panels.state.busy;onClicked:controller.moveSheet(modelData.id,1)}
@@ -124,64 +132,141 @@ Item {
                 }
             }
             RowLayout {
-                Action {text:"Подготовить активный лист";highlighted:true;enabled:!!panels.state.activeSheet&&!panels.state.busy;onClicked:{sheetsDialog.close();controller.prepareQuality()}}
-                Action {text:"Оцифровать все листы";enabled:!!panels.state.activeSheet&&!panels.state.busy;onClicked:{sheetsDialog.close();controller.digitiseAll()}}
+                Layout.fillWidth:true
+                Label {text:"Область обработки"}
+                Choice {id:batchScope;objectName:"digitisingScope";model:["Выбранная обрезка","Полные листы"]}
+                Label {text:panels.state.areaName||"Участок KML не выбран";Layout.fillWidth:true;elide:Text.ElideRight;color:"#687383"}
                 Action {text:"Сопоставить группы…";enabled:(panels.state.classMappings||[]).length>0&&!panels.state.busy;onClicked:{sheetsDialog.close();groupsDialog.open()}}
+            }
+            Label {text:"Способ обработки";font.bold:true}
+            RowLayout {
+                Layout.fillWidth:true;spacing:8
+                Repeater {
+                    model:sheetsDialog.digitisingModes
+                    delegate:Rectangle {
+                        required property var modelData
+                        Layout.fillWidth:true;Layout.preferredWidth:1
+                        implicitHeight:cardContents.implicitHeight+16
+                        color:"#f7f8fa";border.color:"#e1e6ed";radius:4
+                        ColumnLayout {
+                            id:cardContents;anchors.top:parent.top;anchors.left:parent.left;anchors.right:parent.right;anchors.margins:8;spacing:6
+                            Action {objectName:"digitisingMode_"+modelData.mode;text:modelData.title;Layout.fillWidth:true
+                                enabled:sheetsDialog.readyToDigitise;onClicked:sheetsDialog.confirmBatch(modelData)}
+                            Label {text:modelData.detail;Layout.fillWidth:true;Layout.minimumHeight:44;wrapMode:Text.WordWrap;color:"#566273";font.pixelSize:12}
+                        }
+                    }
+                }
+            }
+        }
+        readonly property bool readyToDigitise: !!panels.state.activeSheet&&!panels.state.busy&&(batchScope.currentIndex===1||!!panels.state.areaName)
+        function confirmBatch(mode) {
+            if(!readyToDigitise)return
+            digitisingConfirm.mode=mode
+            digitisingConfirm.scope=batchScope.currentIndex===1?"full":"clip"
+            digitisingConfirm.areaLabel=digitisingConfirm.scope==="full"?"Полные листы":"Выбранная обрезка · "+panels.state.areaName
+            digitisingConfirm.open()
+        }
+    }
+    SurfaceDialog {
+        id:digitisingConfirm;objectName:"digitisingConfirmation";title:"Подтверждение обработки"
+        width:Math.min(470,appRoot.width-50);height:236
+        property var mode: ({})
+        property string scope:""
+        property string areaLabel:""
+        contentItem:ColumnLayout {
+            spacing:10
+            Label {text:digitisingConfirm.mode.title||"";font.bold:true;font.pixelSize:15;Layout.fillWidth:true}
+            Label {text:"Область обработки · "+digitisingConfirm.areaLabel;Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#566273"}
+            Label {text:digitisingConfirm.mode.detail||"";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#566273"}
+            Item {Layout.fillHeight:true}
+        }
+        footer:Item {
+            implicitHeight:50
+            RowLayout {
+                anchors.right:parent.right;anchors.rightMargin:14;anchors.verticalCenter:parent.verticalCenter;spacing:8
+                Action {objectName:"cancelDigitising";text:"Отмена";onClicked:digitisingConfirm.close()}
+                Action {objectName:"acceptDigitising";text:digitisingConfirm.mode.action||"Продолжить";highlighted:true
+                    enabled:!!digitisingConfirm.mode.mode&&!panels.state.busy
+                    onClicked:{
+                        var mode=digitisingConfirm.mode.mode,scope=digitisingConfirm.scope
+                        digitisingConfirm.close()
+                        sheetsDialog.close()
+                        controller.startDigitising(mode,scope)
+                    }}
             }
         }
     }
-    component MatchCard: Rectangle {
-        id:card
-        required property string side
-        readonly property var choice:side==="A"?panels.state.matchingA||({}):panels.state.matchingB||({})
-        Layout.fillWidth:true;implicitHeight:112;radius:4;color:"#f5f7fa"
-        border.width:panels.state.matchingSide===side?2:1;border.color:panels.state.matchingSide===side?(side==="A"?"#356ac3":"#d78119"):"#dce0e6"
-        ColumnLayout {anchors.fill:parent;anchors.margins:9;spacing:5
-            RowLayout {Layout.fillWidth:true
-                Label {text:side;font.bold:true;color:side==="A"?"#356ac3":"#bd6e10";font.pixelSize:16}
-                Choice {Layout.fillWidth:true;model:(panels.state.sheets||[]).filter(function(s){return s.processed});textRole:"name";valueRole:"id";currentIndex:model.findIndex(function(s){return s.id===card.choice.sheet})
-                    onActivated:controller.chooseMatchingGroup(side,currentValue,0)}
-                Action {text:"На карте";highlighted:panels.state.matchingSide===side;enabled:!panels.state.busy;onClicked:controller.setMatchingSide(side)}
+    Connections {target:controller;function onBatchPalettesPrepared(){batchPaletteDialog.open()}}
+    SurfaceDialog {
+        id:batchPaletteDialog; objectName:"batchPaletteDialog"; title:"Палитры листов"
+        width:Math.min(670,appRoot.width-50);height:Math.min(510,appRoot.height-70)
+        contentItem:ColumnLayout {
+            Label {Layout.fillWidth:true;wrapMode:Text.WordWrap
+                text:panels.state.batchMode==="review"?"Откройте палитры, которые нужно поправить, или подтвердите все сразу.":"Подготовьте и сохраните палитры нужных листов. Следующий шаг запускается вручную."}
+            ListView {
+                Layout.fillWidth:true;Layout.fillHeight:true;clip:true;spacing:5;model:panels.state.batchPalettes||[]
+                ScrollBar.vertical:ScrollBar {}
+                delegate:Rectangle {
+                    required property var modelData
+                    width:ListView.view.width;height:46;radius:4;color:"#f5f7fa"
+                    RowLayout {anchors.fill:parent;anchors.margins:6
+                        Label {Layout.fillWidth:true;text:modelData.name;elide:Text.ElideRight}
+                        Repeater {model:modelData.swatches;Rectangle {required property string modelData;width:12;height:12;radius:2;color:modelData||"#ddd"}}
+                        Label {text:modelData.confirmed?"Готово":modelData.prepared?"К проверке":"Не подготовлена";color:"#687383"}
+                        Action {text:modelData.prepared?"Открыть":"Подготовить";enabled:!panels.state.busy
+                            onClicked:{controller.openBatchPalette(modelData.id);if(!panels.state.error)batchPaletteDialog.close()}}
+                    }
+                }
             }
-            RowLayout {Layout.fillWidth:true
-                Rectangle {width:24;height:24;radius:3;color:card.choice.color||"#eef1f6";border.color:"#aeb8c5"}
-                Choice {Layout.fillWidth:true;model:(panels.state.classMappings||[]).filter(function(g){return g.sheet===card.choice.sheet&&!g.matched});textRole:"group"
-                    displayText:card.choice.group?"Группа "+card.choice.group:"Выберите заливку…";currentIndex:model.findIndex(function(g){return g.group===card.choice.group})
-                    delegate:ItemDelegate {required property var modelData;width:parent.width
-                        contentItem:RowLayout {Rectangle {width:18;height:18;color:modelData.color;radius:2} Label {text:"Группа "+modelData.group;Layout.fillWidth:true}}}
-                    onActivated:controller.chooseMatchingGroup(side,card.choice.sheet,model[currentIndex].group)}
-            }
-            Label {text:card.choice.className||"Щёлкните нужную заливку на карте";Layout.fillWidth:true;elide:Text.ElideRight;color:"#566273";font.pixelSize:11}
+            Action {objectName:"confirmBatchPalettes";text:panels.state.batchMode==="review"?"Подтвердить все и запустить":"Запустить обработку"
+                highlighted:true;enabled:!panels.state.busy&&(panels.state.batchPalettes||[]).some(row=>panels.state.batchMode==="review"?row.prepared:row.confirmed)
+                onClicked:{batchPaletteDialog.close();controller.confirmBatch()}}
         }
     }
     Rectangle {
         id:groupsDialog;objectName:"workspaceGroupsDialog";parent:appRoot.mapViewport
         anchors.bottom:parent.bottom;anchors.horizontalCenter:parent.horizontalCenter;anchors.bottomMargin:10;z:135
-        width:Math.min(850,parent.width-30);height:matchingBody.visible?matchingContent.implicitHeight+20:52
+        width:Math.min(830,parent.width-30);height:matchingContent.implicitHeight+20
         color:"white";border.color:"#cbd4e1";radius:5;visible:panels.state.groupMatching===true
-        function open(){appRoot.chooseView();controller.beginGroupMatching()}
+        property var anchor:panels.state.matchingA||({})
+        property var sources:panels.state.matchingSources||[]
+        function open(){appRoot.chooseView();controller.startMatching()}
         function close(){controller.endGroupMatching()}
+        function label(row) {
+            var name=row.className||"Группа "+row.group
+            return name.startsWith(row.sheetName+" · ")?name:row.sheetName+" · "+name
+        }
         MouseArea {anchors.fill:parent;acceptedButtons:Qt.AllButtons;onWheel:function(wheel){wheel.accepted=true}}
         ColumnLayout {id:matchingContent;anchors.fill:parent;anchors.margins:10;spacing:7
             RowLayout {Layout.fillWidth:true
                 Label {text:"Группы листов";font.bold:true}
-                Label {text:"Выберите заливку "+(panels.state.matchingSide||"A")+" на карте";Layout.fillWidth:true;color:"#687383";font.pixelSize:12}
+                Label {text:groupsDialog.anchor.group?"Отметьте группы на других листах":"Щёлкните основную группу на карте";Layout.fillWidth:true;elide:Text.ElideRight;color:"#687383"}
                 CheckBox {text:"Подсветка";checked:appRoot.matchingHighlight;onClicked:appRoot.matchingHighlight=checked}
-                Action {text:matchingBody.visible?"Свернуть":"Развернуть";onClicked:matchingBody.visible=!matchingBody.visible}
+                Action {text:"Сбросить выбор";enabled:!panels.state.busy&&!!groupsDialog.anchor.group;onClicked:controller.resetMatching()}
                 Action {text:"×";onClicked:groupsDialog.close()}
             }
-            ColumnLayout {id:matchingBody;Layout.fillWidth:true;spacing:7
-                RowLayout {Layout.fillWidth:true;spacing:10;MatchCard {side:"A"} MatchCard {side:"B"}}
-                RowLayout {Layout.fillWidth:true
-                    Label {text:"Общий класс"}
-                    Choice {id:matchTarget;Layout.fillWidth:true;model:panels.state.projectClasses||[];textRole:"name";valueRole:"id";currentIndex:Math.max(0,(panels.state.matchingA||{}).classId-1)}
-                    Input {id:matchName;Layout.preferredWidth:200;maximumLength:200;placeholderText:"Или название нового класса"}
-                    Action {text:"Сопоставить";highlighted:true;enabled:(!!(panels.state.matchingA||{}).group||!!(panels.state.matchingB||{}).group)&&!panels.state.busy;onClicked:controller.applyMatchedGroups(matchTarget.currentValue||0,matchName.text)}
+            RowLayout {Layout.fillWidth:true
+                Rectangle {width:16;height:16;radius:2;color:groupsDialog.anchor.color||"#edf3fc"}
+                Label {Layout.fillWidth:true;elide:Text.ElideRight
+                    text:groupsDialog.anchor.group?"Основная: "+groupsDialog.label(groupsDialog.anchor):"Основная группа не выбрана"}
+                Choice {Layout.preferredWidth:180;model:[{id:"",name:"Лист под курсором"}].concat((panels.state.sheets||[]).filter(s=>s.processed));textRole:"name";valueRole:"id"
+                    currentIndex:Math.max(0,model.findIndex(row=>row.id===panels.state.matchingSheet));onActivated:controller.useMatchingSheet(currentValue)}
+            }
+            ListView {
+                Layout.fillWidth:true;Layout.preferredHeight:Math.min(120,groupsDialog.sources.length*30)
+                visible:groupsDialog.sources.length>0;clip:true;model:groupsDialog.sources
+                ScrollBar.vertical:ScrollBar {}
+                delegate:RowLayout {required property var modelData;width:ListView.view.width;height:30
+                    Rectangle {width:14;height:14;radius:2;color:modelData.color}
+                    Label {Layout.fillWidth:true;elide:Text.ElideRight;text:groupsDialog.label(modelData)}
+                    Action {text:"×";enabled:!panels.state.busy;onClicked:controller.toggleMatchingSource(modelData.sheet,modelData.group)}
                 }
-                RowLayout {Layout.fillWidth:true
-                    Label {text:"Готовые заливки исчезают из списков, дубликаты групп удаляются. Можно назначить общую группу одному образцу.";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#687383";font.pixelSize:11}
-                    Action {text:"Проверить стыки";enabled:!panels.state.busy;onClicked:controller.checkSeams()}
-                }
+            }
+            RowLayout {Layout.fillWidth:true
+                Action {text:"Проверить стыки";enabled:!panels.state.busy;onClicked:{groupsDialog.close();controller.checkSeams()}}
+                Item {Layout.fillWidth:true}
+                Action {objectName:"applyMatchingSources";text:"Привязать · "+groupsDialog.sources.length;highlighted:true
+                    enabled:groupsDialog.sources.length>0&&!panels.state.busy;onClicked:controller.applyMatchingSources()}
             }
         }
     }
@@ -244,15 +329,15 @@ Item {
             Label {font.pixelSize:12;text:"Общие границы меняются согласованно. Контур участка и узлы соединений закреплены.";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#687383"}
             Choice {id:smoothScope;Layout.fillWidth:true;model:[{key:"selected",name:"Выбранные полигоны"},{key:"group",name:"Одна группа"},{key:"all",name:"Весь результат"}];textRole:"name";valueRole:"key";enabled:!panels.state.busy;onActivated:smoothPanel.dirtyPreview=true}
             Choice {id:smoothGroup;visible:smoothScope.currentValue==="group";Layout.fillWidth:true;model:panels.state.projectClasses||[];textRole:"name";valueRole:"id";enabled:!panels.state.busy;onActivated:smoothPanel.dirtyPreview=true}
-            Choice {id:smoothMode;objectName:"smoothingMode";Layout.fillWidth:true;model:[{key:"gentle",name:"Бережное"},{key:"smooth",name:"Плавное"},{key:"simplify",name:"Упрощение"}];textRole:"name";valueRole:"key";enabled:!panels.state.busy;onActivated:smoothPanel.dirtyPreview=true}
+            Choice {id:smoothMode;objectName:"smoothingMode";Layout.fillWidth:true;model:[{key:"gentle",name:"Бережное"},{key:"smooth",name:"Плавное"},{key:"simplify",name:"Упрощение"}];textRole:"name";valueRole:"key";currentIndex:1;enabled:!panels.state.busy;onActivated:smoothPanel.dirtyPreview=true}
             RowLayout {Layout.fillWidth:true
                 Label {text:"Сила"}
-                Slider {id:smoothStrength;objectName:"smoothingStrength";Layout.fillWidth:true;from:0;to:100;stepSize:1;value:50;enabled:!panels.state.busy;onMoved:smoothPanel.dirtyPreview=true}
+                Slider {id:smoothStrength;objectName:"smoothingStrength";Layout.fillWidth:true;from:0;to:100;stepSize:1;value:65;enabled:!panels.state.busy;onMoved:smoothPanel.dirtyPreview=true}
                 Label {text:Math.round(smoothStrength.value)+"%";Layout.preferredWidth:38}
             }
             Action {text:"Предпросмотр";objectName:"previewSmoothingButton";Layout.fillWidth:true;highlighted:true;enabled:!panels.state.busy&&panels.state.count>0;onClicked:smoothPanel.preview()}
             CheckBox {objectName:"smoothingComparison";text:"Показывать сглаженный контур";checked:panels.state.geometryPreviewVisible!==false;enabled:panels.state.geometryReady;onClicked:controller.showSmoothPreview(checked)}
-            Label {text:smoothPanel.dirtyPreview&&panels.state.geometryReady?"Настройки изменены. Обновите предпросмотр.":panels.state.smoothInfo||"Бережное сглаживание выполняется и при оцифровке. Изменение можно отменить.";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#566273";font.pixelSize:12}
+            Label {text:smoothPanel.dirtyPreview&&panels.state.geometryReady?"Настройки изменены. Обновите предпросмотр.":panels.state.smoothInfo||"Приблизьте общую границу и переключайте исходный и сглаженный контуры для сравнения.";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:"#566273";font.pixelSize:12}
             Item {Layout.fillHeight:true}
             Action {text:"Применить";objectName:"applySmoothingButton";Layout.fillWidth:true;highlighted:true;enabled:panels.state.geometryReady&&!panels.state.busy&&!smoothPanel.dirtyPreview;onClicked:{controller.acceptGeometry();smoothPanel.close()}}
         }
@@ -330,7 +415,7 @@ Item {
                         Input {id:lineDisplayColor;Layout.fillWidth:true;text:linesDialog.selectedType.style?linesDialog.selectedType.style.color:"#b53239";placeholderText:"#RRGGBB"}
                         Action {text:"Выбрать";onClicked:panels.chooseColor(lineDisplayColor)}
                     }
-                    Action {text:"Взять цвет с карты · пипетка";Layout.fillWidth:true;enabled:!panels.state.busy
+                    Action {objectName:"sampleLineStyleButton";text:"Взять цвет с карты · пипетка";Layout.fillWidth:true;enabled:!panels.state.busy
                         onClicked:if(linesDialog.save(false)){var identity=panels.state.currentLineType;linesDialog.close();panels.lineStyleColourRequested(identity,false)}}
                     RowLayout {Layout.fillWidth:true
                         Label {text:"Толщина";Layout.fillWidth:true}
@@ -365,7 +450,7 @@ Item {
     Dialog {
         id:lineAttributes;objectName:"workspaceLineAttributes";title:"Атрибуты линий"
         parent:appRoot.mapViewport;x:parent.width-width;y:0;width:340;height:Math.min(parent.height,450+Math.min(5,(panels.state.lineFields||[]).length)*68)
-        modal:false;dim:false;focus:false;closePolicy:Popup.NoAutoClose;visible:appRoot.attributesPinned&&panels.state.lineMode===true
+        modal:false;dim:false;focus:false;closePolicy:Popup.NoAutoClose;visible:appRoot.attributesPinned&&panels.state.lineMode===true&&!appRoot.polygonInspector
         padding:14;background:Rectangle {color:"white";border.color:"#dce0e6"}
         header:RowLayout {height:46
             Label {text:"Атрибуты линий";font.pixelSize:15;font.bold:true;leftPadding:14;Layout.fillWidth:true}
@@ -390,7 +475,7 @@ Item {
                         delegate:ColumnLayout {required property var modelData;Layout.fillWidth:true
                             RowLayout {Layout.fillWidth:true
                                 Label {text:modelData.label;Layout.fillWidth:true;elide:Text.ElideRight}
-                                Action {text:"⋯";onClicked:lineFieldDialog.edit(modelData)}
+                                Action {text:"Изменить поле";onClicked:lineFieldDialog.edit(modelData)}
                             }
                             Input {Layout.fillWidth:true;visible:modelData.type!=="choice"&&modelData.type!=="boolean";text:lineAttributes.draft[modelData.key]===undefined||lineAttributes.draft[modelData.key]===null?"":String(lineAttributes.draft[modelData.key]);placeholderText:modelData.type==="date"?"ГГГГ-ММ-ДД":"Не задано"
                                 onTextEdited:lineAttributes.edit(modelData.key,text)}
@@ -410,7 +495,7 @@ Item {
                 }}
             }
         }
-            Shortcut {sequences:["Ctrl+Return","Meta+Return"];enabled:lineAttributes.visible&&lineApply.enabled;onActivated:lineApply.clicked()}
+            Shortcut {autoRepeat:false;sequences:["Ctrl+Return","Ctrl+Enter","Meta+Return","Meta+Enter"];enabled:lineAttributes.visible&&lineApply.enabled&&!appRoot.modalOpen;onActivated:lineApply.clicked()}
     }
     SurfaceDialog {
         id:lineFieldsDialog;objectName:"workspaceLineFields";title:"Поля линий";width:500;height:390
@@ -490,12 +575,18 @@ Item {
         id:updateDialog;objectName:"workspaceUpdates";title:"Обновление GeoTrace";width:560;height:430
         contentItem:ColumnLayout {spacing:12
             Label {text:"Установлена версия "+controller.releaseLabel;font.bold:true}
+            CheckBox {
+                objectName:"automaticUpdatesToggle"
+                text:"Проверять и скачивать обновления при запуске"
+                checked:panels.state.automaticUpdatesEnabled===true
+                onToggled:controller.setAutomaticUpdates(checked)
+            }
             Label {text:panels.state.updateMessage||"";Layout.fillWidth:true;wrapMode:Text.WordWrap;color:panels.state.updateState==="error"?"#a3313f":"#303944"}
             ProgressBar {Layout.fillWidth:true;visible:panels.state.updateState==="checking"||panels.state.updateState==="downloading";indeterminate:panels.state.updateState==="checking";from:0;to:100;value:panels.state.updateProgress||0}
             ScrollView {Layout.fillWidth:true;Layout.fillHeight:true;clip:true
                 TextArea {text:panels.state.updateNotes||"Изменения новой версии появятся здесь после проверки.";readOnly:true;textFormat:TextEdit.PlainText;wrapMode:TextEdit.Wrap;color:"#566273";background:null}}
             RowLayout {Layout.fillWidth:true
-                Action {text:"Проверить";objectName:"checkUpdatesButton";enabled:["checking","downloading"].indexOf(panels.state.updateState)<0;onClicked:controller.checkUpdates()}
+                Action {text:"Проверить";objectName:"checkUpdatesButton";enabled:["checking","downloading","launching"].indexOf(panels.state.updateState)<0;onClicked:controller.checkUpdates()}
                 Action {text:"Скачать";visible:panels.state.updateState==="available";highlighted:true;onClicked:controller.downloadUpdate()}
                 Action {text:"Отменить загрузку";visible:panels.state.updateState==="downloading";onClicked:controller.cancelUpdateDownload()}
                 Action {text:"Установить и закрыть GeoTrace";visible:panels.state.updateState==="ready";enabled:!panels.state.busy;highlighted:true;onClicked:{updateDialog.close();appRoot.request("installUpdate")}}
@@ -636,6 +727,5 @@ Item {
     }
     Connections {target:controller
         function onExportFrameReady(){layoutWindow.setValue("extent","bounds");layoutWindow.setValue("bounds",controller.state.exportFrameBounds);layoutWindow.show()}
-        function onGroupsMatched(){matchName.text=""}
     }
 }

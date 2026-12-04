@@ -1,7 +1,7 @@
 """Smooth a shared boundary network, with fixed junctions and checked coverage."""
 import numpy as np
 import shapely
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union, polygonize
 from shapely.strtree import STRtree
 
@@ -143,6 +143,130 @@ def smooth_partition(polygons,pixel=1.,mode='gentle',strength=50,selected=None,c
     return current,info
 
 
+def _manual_curve(line,pixel,mode,strength,factor):
+    amount=strength/100*factor
+    tolerance=pixel*amount*{'gentle':.48,'smooth':1.40,'simplify':2.1}[mode]
+    prepared=line.simplify(tolerance*.7 if mode=='smooth' else tolerance,preserve_topology=False)
+    if mode in ('gentle','smooth') and len(prepared.coords)>2 and (not line.is_ring or prepared.is_ring):
+        prepared,_=_curve(prepared,pixel,'gentle',strength*factor,1.)
+    if line.is_ring!=prepared.is_ring or prepared.is_empty:
+        return line,tolerance
+    return prepared,tolerance
+
+
+def _rings(geometry):
+    return [geometry.exterior,*geometry.interiors]
+
+
+def _manual_arcs(left,right,minimum):
+    from .boundary_drag import parts
+    for a, first in enumerate(left):
+        for b, second in enumerate(right):
+            contact=first.intersection(second)
+            if contact.length<minimum:
+                continue
+            for arc in parts(shapely.line_merge(contact),'LineString'):
+                if arc.length>=minimum and len(arc.coords)>2:
+                    yield a,b,arc
+
+
+def _replace_smooth_arc(geometry,ring,drag,moved,inverse,closed):
+    from .boundary_drag import parts, replace_arc
+    outlines=_rings(geometry)
+    outlines[ring]=moved if closed else replace_arc(outlines[ring],drag,moved,inverse)
+    candidate=Polygon(outlines[0],outlines[1:])
+    if not candidate.is_valid:
+        pieces=list(parts(shapely.make_valid(candidate),'Polygon'))
+        if len(pieces)!=1:
+            raise ValueError('Граница пересекает соседний контур.')
+        candidate=pieces[0]
+    if candidate.is_empty or not candidate.is_valid or len(candidate.interiors)!=len(geometry.interiors):
+        raise ValueError('Сглаживание меняет структуру полигона.')
+    return candidate
+
+
+def _manual_contact(arc,owners,current,perimeter,affine,reference,mode,strength,area_budgets):
+    from .boundary_drag import Drag
+    from shapely.errors import GEOSException
+
+    inverse=~affine
+    pixel=np.sqrt(abs(affine.determinant))
+    world=np.asarray(arc.coords)
+    x,y=inverse*(world[:,0],world[:,1])
+    native=LineString(np.column_stack((x,y)))
+    drag=Drag(owners,world,np.asarray(native.coords),np.ones(len(world)),native.length)
+    closed=arc.is_ring
+    tolerance=max(pixel*pixel*1e-6,perimeter.area*5e-12)
+    for factor in (1.,.55,.28):
+        candidate,limit=_manual_curve(native,reference/pixel,mode,strength,factor)
+        if candidate.equals(native):
+            break
+        shift=candidate.hausdorff_distance(native)
+        if shift>limit*1.25:
+            continue
+        xy=np.asarray(candidate.coords)
+        wx,wy=affine*(xy[:,0],xy[:,1])
+        moved=np.column_stack((wx,wy))
+        if not closed:
+            moved[[0,-1]]=world[[0,-1]]
+        try:
+            after=[_replace_smooth_arc(current[i],ring,drag,moved,inverse,closed) for i,ring in owners]
+            if any(abs(new.area-area)>budget for new,(area,budget) in zip(after,area_budgets)):
+                continue
+            if after[0].intersection(after[1]).area>tolerance:
+                continue
+            if unary_union(after).symmetric_difference(perimeter).area<=tolerance:
+                return after,shift*pixel,factor<1.
+        except (ValueError,GEOSException):
+            continue
+    return None
+
+
+def _manual_contacts(result,mode,strength,selected,pixels,check):
+    if mode not in MODES or not np.isfinite(strength) or not 0<=strength<=100:
+        raise ValueError('Выберите тип сглаживания и силу от 0 до 100.')
+    original=[feature['geometry'] for feature in result.features]
+    current=list(original)
+    vertex_count=int(shapely.get_num_coordinates(original).sum()) if original else 0
+    info=dict(changed=0,arcs=0,eligible=0,vertices_before=vertex_count,
+              vertices_after=vertex_count,max_shift_pixels=0.,max_shift_working=0.,limited=False)
+    if not original or strength==0:
+        return current,info
+    affine=result.raster.transform
+    pixel=np.sqrt(abs(affine.determinant))
+    tree=STRtree(original)
+    areas=shapely.area(original)
+    budgets=np.maximum(np.maximum(pixels,pixel*.95)**2*.45,areas*(.025+.055*strength/100))
+    original_rings=[_rings(geometry) for geometry in original]
+    offsets={}
+    for i,first in enumerate(original):
+        if check:
+            check()
+        for j in sorted(tree.query(first,predicate='intersects')):
+            j=int(j)
+            if j<=i or selected is not None and i not in selected and j not in selected:
+                continue
+            reference=max(min(pixels[i],pixels[j]),pixel*.95)
+            perimeter=None
+            for a,b,arc in _manual_arcs(original_rings[i],original_rings[j],reference*.55):
+                info['eligible']+=1
+                if perimeter is None:
+                    perimeter=unary_union((current[i],current[j]))
+                plan=_manual_contact(arc,[(i,a),(j,b)],current,perimeter,affine,reference,
+                                     mode,strength,((areas[i],budgets[i]),(areas[j],budgets[j])))
+                if plan is not None:
+                    (current[i],current[j]),shift,limited=plan
+                    for index in (i,j):
+                        offsets[index]=max(offsets.get(index,0.),shift)
+                    info['arcs']+=1
+                    info['limited']|=limited
+    info['changed']=len(offsets)
+    info['vertices_after']=int(shapely.get_num_coordinates(current).sum())
+    info['max_shift_pixels']=float(max((shift/pixels[i] for i,shift in offsets.items()),default=0.))
+    info['max_shift_working']=float(max(offsets.values(),default=0.)/pixel)
+    return current,info
+
+
 def smooth_result(document,result,mode='gentle',strength=50,object_ids=None,check=None):
     from .editing import _result_from_features
     from .sheet_seams import native_pixel
@@ -151,17 +275,17 @@ def smooth_result(document,result,mode='gentle',strength=50,object_ids=None,chec
         sizes={s.id:native_pixel(s) for s in document.sheets}
     else:
         sizes={s.id:max(abs(s.raster.transform.a)*s.raster.rgb.shape[1]/s.raster.source_size[0],abs(s.raster.transform.e)*s.raster.rgb.shape[0]/s.raster.source_size[1]) for s in document.sheets}
-    default=min(sizes.values(),default=1.)
+    default=min(sizes.values(),default=np.sqrt(abs(result.raster.transform.determinant)))
     per_feature=[min((sizes[s] for s in f['properties'].get('source_sheet','').split(';') if s in sizes),default=default) for f in result.features]
     selected=None if object_ids is None else {i for i,f in enumerate(result.features) if f['properties']['object_id'] in object_ids}
     if selected is not None and not selected:raise ValueError('Выберите полигоны или группу для сглаживания.')
-    originals=[f['geometry'] for f in result.features]
-    polygons,info=smooth_partition(originals,default,mode,strength,selected,check=check,pixels=per_feature)
-    info['max_shift_pixels']=max((old.boundary.hausdorff_distance(new.boundary)/size for old,new,size in zip(originals,polygons,per_feature)),default=0.)
+    polygons,info=_manual_contacts(result,mode,strength,selected,per_feature,check)
+    if not info['changed']:
+        return result,info
     features=[]
-    for f,old,new in zip(result.features,originals,polygons):
+    for f,new in zip(result.features,polygons):
         props=dict(f['properties']);geometry=f['geometry']
-        if new is not old:
+        if new is not geometry:
             geometry=new
             props.update(review='edited',origin='manual_smooth')
         features.append(dict(geometry=geometry,properties=props))

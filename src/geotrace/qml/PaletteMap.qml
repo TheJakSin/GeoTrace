@@ -75,7 +75,7 @@ Rectangle {
         }
         onPositionChanged: function(mouse) {
             if (!pressed) return
-            if (Math.hypot(mouse.x-start.x,mouse.y-start.y) >= Qt.styleHints.startDragDistance) moved = true
+            if (Math.hypot(mouse.x-start.x,mouse.y-start.y) >= Math.max(3, Qt.styleHints.startDragDistance)) moved = true
             if(view.framing && pressedButtons===Qt.LeftButton){view.frameEnd=Qt.point(mouse.x,mouse.y);return}
             if (moved) view.setCenterAt(mouse.x,mouse.y,mapAnchor.x,mapAnchor.y)
         }
@@ -87,8 +87,10 @@ Rectangle {
                 return
             }
             if (moved || mouse.button !== Qt.LeftButton || !view.picking) return
-            var x = Math.floor((mouse.x-mapLayer.x)/view.pixelScale)
-            var y = Math.floor((mouse.y-mapLayer.y)/view.pixelScale)
+            // Use the press position in local logical pixels. Mouse release
+            // coordinates can shift a few pixels under Windows scaling.
+            var x = Math.floor((start.x-mapLayer.x)/view.pixelScale)
+            var y = Math.floor((start.y-mapLayer.y)/view.pixelScale)
             if (x>=0 && y>=0 && x<view.columns && y<view.rows) view.sampled(x,y)
         }
         onWheel: function(wheel) {

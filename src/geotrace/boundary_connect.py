@@ -1,11 +1,12 @@
 """Local boundary attachment, keeping feature identities and attributes intact."""
 from dataclasses import dataclass
 import numpy as np
-from shapely import STRtree
-from shapely.geometry import Point,LineString,Polygon
+from shapely import STRtree, get_coordinates, line_merge, make_valid
+from shapely.errors import GEOSException
+from shapely.geometry import Point,LineString,MultiLineString,Polygon,box
 from shapely.ops import substring,unary_union
-from .boundary_drag import Drag,distances,replace_arc,parts
-from .editing import transform_geometry,_valid_footprint,_result_from_features
+from .boundary_drag import Drag,distances,replace_arc,parts,adaptive_arc,bounded_drag
+from .editing import transform_geometry,_valid_footprint
 
 
 def ring_arc(ring,start,end):
@@ -20,35 +21,29 @@ def ring_arc(ring,start,end):
 
 
 class Context:
-    def __init__(self,result,blocked=()):
+    def __init__(self,result,blocked=(),tree=None):
         self.result=result;self.inverse=~result.raster.transform
-        self.tree=STRtree([f['geometry'] for f in result.features]);self.blocked=set(blocked);self._footprint=None
+        self.tree=tree if tree is not None else STRtree([f['geometry'] for f in result.features])
+        self.blocked=set(blocked);self._footprint=None
         self.edge_index=None
+        self.coverages={}
+        self.rings={}
     @property
     def footprint(self):
         if self._footprint is None:self._footprint=_valid_footprint(self.result.raster)
         return self._footprint
     def ring(self,i,j=0):
-        g=self.result.features[i]['geometry'];return transform_geometry([g.exterior,*g.interiors][j],self.inverse)
+        key=i,j
+        if key not in self.rings:
+            g=self.result.features[i]['geometry']
+            self.rings[key]=transform_geometry([g.exterior,*g.interiors][j],self.inverse)
+        return self.rings[key]
 
-
-def span_drag(context,owner,ring,start,end,tolerance):
-    outline=context.ring(owner,ring)
-    if outline.distance(Point(end))>tolerance:raise ValueError('Вторую точку поставьте на той же границе выбранного полигона.')
-    coords=ring_arc(outline,start,end);world=np.array([context.result.raster.transform*tuple(p) for p in coords])
-    # A two-click span may end at a junction but must never pull one through.
-    path=LineString(coords);world_path=LineString(world)
-    owners=[(owner,ring)]
-    for k in context.tree.query(world_path):
-        k=int(k)
-        if k==owner:continue
-        other=transform_geometry(context.result.features[k]['geometry'].boundary,context.inverse)
-        contact=path.intersection(other)
-        if contact.length>1e-6:raise ValueError('Этот участок уже общий. Для его перемещения используйте «Тянуть».')
-        for pt in parts(contact,'Point'):
-            s=path.project(pt)
-            if 1e-6<s<path.length-1e-6:raise ValueError('На участке есть стык нескольких границ. Выберите участок до стыка.')
-    return Drag(owners,world,coords,np.ones(len(coords)),path.length)
+    def pair_coverage(self, owners):
+        key=tuple(sorted(owners))
+        if key not in self.coverages:
+            self.coverages[key]=unary_union([self.result.features[i]['geometry'] for i in key])
+        return self.coverages[key]
 
 
 @dataclass
@@ -60,42 +55,69 @@ class Target:
     score:float
 
 
-def find_target(context,drag,moved,tolerance,preferred=None):
-    if tolerance<=0 or not np.isfinite(tolerance):raise ValueError('Некорректная область захвата.')
-    inverse=context.inverse
-    pixel=np.array([inverse*tuple(p) for p in moved]);active=np.flatnonzero(drag.weights>.2)
-    if len(active)<2:active=np.arange(len(pixel))
-    first,last=pixel[active[0]],pixel[active[-1]];path=LineString(pixel)
-    center=path.interpolate(.5,normalized=True)
-    bounds=transform_geometry(path.buffer(tolerance*4).envelope,context.result.raster.transform)
-    exclude={i for i,j in drag.owners};targets=[]
-    for k in context.tree.query(bounds):
-        k=int(k)
-        if k in exclude or k in context.blocked:continue
-        g=context.result.features[k]['geometry']
-        # Interior rings represent real holes and islands; choose them explicitly
-        # through their own exterior rather than grabbing across an unrelated hole.
-        ring=context.ring(k);distance=ring.distance(center)
-        capture=tolerance*(1.6 if k==preferred else 1.)
-        if distance>capture:continue
-        if max(ring.distance(Point(first)),ring.distance(Point(last)))>tolerance*4:continue
-        try:arc=ring_arc(ring,first,last)
-        except ValueError:continue
-        length=LineString(arc).length
-        if not .2*path.length<=length<=5*path.length:continue
-        a,b=last-first,arc[-1]-arc[0]
-        alignment=abs(np.dot(a,b))/max(np.linalg.norm(a)*np.linalg.norm(b),1e-30)
-        if alignment<.55:continue
-        score=distance+tolerance*(1-alignment)
-        native=context.result.features[k]['geometry'].exterior
-        t=context.result.raster.transform
-        world=ring_arc(native,t*tuple(first),t*tuple(last))
-        arc=np.array([context.inverse*tuple(p) for p in world])
-        targets.append(Target(k,0,arc,world,score))
-    if preferred is not None:
-        held=next((t for t in targets if t.owner==preferred),None)
-        if held:return held
-    return min(targets,key=lambda t:(t.score,t.owner)) if targets else None
+def attachment_targets(context,drag,moved,tolerance,preferred=None):
+    if tolerance<=0 or not np.isfinite(tolerance):
+        raise ValueError('Некорректная область захвата.')
+    pixel = np.array([context.inverse*tuple(p) for p in moved])
+    active = np.flatnonzero(drag.weights > .2)
+    if len(active) < 2:
+        active = np.arange(len(pixel))
+    first, last = pixel[active[0]], pixel[active[-1]]
+    center = Point(pixel[np.argmax(drag.weights)])
+    transform = context.result.raster.transform
+    world_center = Point(transform*(center.x,center.y))
+    radius = tolerance*1.35
+    bounds = transform_geometry(box(center.x-radius,center.y-radius,center.x+radius,center.y+radius),transform)
+    exclude = {i for i, _ in drag.owners}
+    targets = []
+    interior = None
+    active_length = LineString(pixel[active]).length
+    artifacts = context.edge_index.artifacts if context.edge_index is not None else ()
+    for index in context.tree.query(bounds):
+        index = int(index)
+        if index in exclude or index in artifacts:
+            continue
+        polygon = context.result.features[index]['geometry']
+        rings = [polygon.exterior, *polygon.interiors]
+        if polygon.contains(world_center):
+            distance = min(context.ring(index, j).distance(center) for j in range(len(rings)))
+            if distance > tolerance*.08:
+                # A deliberate incursion takes priority over a different, nearby edge.
+                if index in context.blocked:
+                    raise ValueError('Правка затрагивает скрытую или заблокированную группу.')
+                interior = index
+                continue
+        if index in context.blocked:
+            continue
+        capture = radius if index == preferred else tolerance
+        for number, native in enumerate(rings):
+            ring = context.ring(index, number)
+            distance = ring.distance(center)
+            if distance > capture or max(ring.distance(Point(first)),ring.distance(Point(last))) > tolerance*4:
+                continue
+            length = min(active_length, ring.length*.4)
+            a, b = first, last
+            try:
+                arc = LineString(ring_arc(ring,a,b))
+            except ValueError:
+                arc = LineString()
+            if arc.is_empty or arc.length < length*.25 or arc.distance(center) > capture or arc.length > length*2:
+                middle = ring.project(center)
+                a = ring.interpolate((middle-length*.38)%ring.length).coords[0]
+                b = ring.interpolate((middle+length*.38)%ring.length).coords[0]
+                if np.dot(last-first,np.subtract(b,a)) < 0:
+                    a, b = b, a
+            try:
+                world = ring_arc(native,transform*tuple(a),transform*tuple(b))
+            except ValueError:
+                continue
+            arc = np.array([context.inverse*tuple(p) for p in world])
+            if LineString(arc).length >= max(min(tolerance*.5,length*.25),1e-6):
+                bias = tolerance*.22 if index == preferred else 0
+                targets.append(Target(index,number,arc,world,distance-bias))
+    if interior is not None:
+        return [], interior
+    return sorted(targets,key=lambda t:(t.score,t.owner,t.ring)), None
 
 
 def moved_arc(context,drag,dx,dy):
@@ -104,33 +126,42 @@ def moved_arc(context,drag,dx,dy):
     return drag.world+drag.weights[:,None]*np.array([t.a*dx+t.b*dy,t.d*dx+t.e*dy])
 
 
-def _polygon(context,index,geometry):
-    old=context.result.features[index]['geometry']
-    if geometry.geom_type!='Polygon' or not geometry.is_valid or geometry.area<abs(context.result.raster.transform.determinant)*.25:
+def _polygon(context,index,geometry,edited_ring=0):
+    old = context.result.features[index]['geometry']
+    pixel_area = abs(context.result.raster.transform.determinant)
+    epsilon = pixel_area*1e-6
+    if not geometry.is_valid:
+        # Removing a source arc can expose a numerical backtrack at an anchor.
+        # Keep the new outline only if all discarded pieces are below pixel precision.
+        repaired = sorted(parts(make_valid(geometry),'Polygon'),key=lambda g:-g.area)
+        if repaired and sum(part.area for part in repaired[1:])<=epsilon:
+            geometry = repaired[0]
+    if geometry.geom_type!='Polygon' or not geometry.is_valid or geometry.area<pixel_area*.25:
         raise ValueError('Соединение разрезает или удаляет полигон. Уменьшите участок правки.')
-    if len(geometry.interiors)!=len(old.interiors):raise ValueError('Соединение затрагивает внутреннюю область. Выберите меньший участок.')
-    for hole in old.interiors:
-        if not any(Polygon(hole).equals(Polygon(r)) for r in geometry.interiors):raise ValueError('Соединение затрагивает внутреннюю область. Выберите меньший участок.')
+    if len(geometry.interiors)!=len(old.interiors):
+        raise ValueError('Соединение затрагивает внутреннюю область. Выберите меньший участок.')
+    new_holes = [Polygon(ring) for ring in geometry.interiors]
+    for number, hole in enumerate(old.interiors, 1):
+        if number == edited_ring:
+            continue
+        if not any(Polygon(hole).symmetric_difference(ring).area <= epsilon for ring in new_holes):
+            raise ValueError('Соединение затрагивает внутреннюю область. Выберите меньший участок.')
     return geometry
 
 
-def assemble(context,drag,arc,fixed=()):
-    result=context.result;changed={};fixed=set(fixed);tol=abs(result.raster.transform.determinant)*1e-6
+def assemble(context,drag,arc):
+    result=context.result;changed={};tol=abs(result.raster.transform.determinant)*1e-6
     for i,j in drag.owners:
         if i in context.blocked:raise ValueError('Группа скрыта или заблокирована.')
         old=result.features[i]['geometry'];rings=[old.exterior,*old.interiors]
         rings[j]=replace_arc(rings[j],drag,arc,context.inverse)
-        changed[i]=_polygon(context,i,Polygon(rings[0],rings[1:]))
-    primary=drag.owners[0][0]
-    for k in fixed:
-        if changed[primary].intersection(result.features[k]['geometry']).area>tol:
-            changed[primary]=_polygon(context,primary,changed[primary].difference(result.features[k]['geometry']))
+        changed[i]=_polygon(context,i,Polygon(rings[0],rings[1:]),j)
     for i,g in list(changed.items()):
         if transform_geometry(g,context.inverse).difference(context.footprint).area>1e-6:
             raise ValueError('Новая граница выходит за участок или попадает в область без данных.')
         for k in context.tree.query(g):
             k=int(k)
-            if k in changed or k in fixed:continue
+            if k in changed:continue
             old=result.features[k]['geometry']
             if g.intersection(old).area<=tol:continue
             if k in context.blocked:raise ValueError('Правка затрагивает скрытую или заблокированную группу.')
@@ -166,56 +197,199 @@ def validate_contacts(context,changed):
             if g.intersection(other).area>tolerance:raise ValueError('Соединение создаёт наложение. Выберите меньший участок.')
 
 
+def check_connection_scope(changed, source, target):
+    if any(i not in (source,target) for i in changed):
+        raise ValueError('Соединение задевает третий полигон. Выберите более короткий участок.')
+
+
+def contact_sections(context,source,target,arc):
+    touched=LineString(arc)
+    # Intersect against a machine-width belt so equal segments with different
+    # vertex densities still identify the same newly shared arc.
+    transform=context.result.raster.transform
+    epsilon=max(abs(transform.a),abs(transform.b),abs(transform.d),abs(transform.e))*1e-6
+    shared=source.boundary.intersection(target.boundary).intersection(touched.buffer(epsilon))
+    lines=list(parts(shared,'LineString'))
+    if not lines:
+        return []
+    return [transform_geometry(line,context.inverse) for line in parts(line_merge(MultiLineString(lines)),'LineString') if line.length>epsilon]
+
+
+def node_intrusion(context,drag,arc,changed):
+    """Insert the exact cut nodes created on the neighbour into the source arc."""
+    i,j=drag.owners[0]
+    if i not in changed or len(changed)!=2:
+        return arc
+    target=next(g for k,g in changed.items() if k!=i)
+    line=LineString(arc)
+    transform=context.result.raster.transform
+    epsilon=max(abs(transform.a),abs(transform.b),abs(transform.d),abs(transform.e))*1e-6
+    stations=list(zip(distances(arc),map(tuple,arc)))
+    left,top,right,bottom=line.bounds
+    for x,y in get_coordinates(target.boundary):
+        if not (left-epsilon<=x<=right+epsilon and top-epsilon<=y<=bottom+epsilon):
+            continue
+        point=Point(x,y)
+        station=line.project(point)
+        if epsilon<station<line.length-epsilon and line.distance(point)<=epsilon:
+            stations.append((station,(x,y)))
+    ordered=[]
+    last=-1.
+    for station,xy in sorted(stations,key=lambda item:item[0]):
+        if station-last>epsilon:
+            ordered.append(xy)
+            last=station
+    noded=np.asarray(ordered)
+    previous=context.result.features[i]['geometry']
+    rings=[previous.exterior,*previous.interiors]
+    rings[j]=replace_arc(rings[j],drag,noded,context.inverse)
+    changed[i]=_polygon(context,i,Polygon(rings[0],rings[1:]),j)
+    return noded
+
+
 def connect_drag(context,drag,dx,dy,tolerance,preferred=None):
     # Widen the moving section for a long pull, avoiding a needle-shaped tip.
     # Junctions still stop the section and an explicit single vertex stays single.
     travel=float(np.hypot(dx,dy))
-    if travel*2.5>drag.length and np.count_nonzero(drag.weights>1e-3)>1:
-        from .boundary_drag import EdgeIndex
-        if context.edge_index is None:context.edge_index=EdgeIndex(context.result)
-        center=drag.pixels[int(np.argmax(drag.weights))]
-        expanded=context.edge_index.plan(*center,max(tolerance,travel/4),False,context.tree)
-        if expanded is not None and set(expanded.owners)==set(drag.owners):drag=expanded
-    arc=moved_arc(context,drag,dx,dy);target=find_target(context,drag,arc,tolerance,preferred)
-    if target:
-        arc=np.vstack((drag.world[0],target.world,drag.world[-1]))
-    changed=assemble(context,drag,arc)
-    if target:node_anchor(context,changed,target.owner,target.ring,target.pixels,target.world)
-    validate_contacts(context,changed)
-    involved=set(changed)
-    if target:involved.add(target.owner)
-    if len(drag.owners)==1:
-        primary=drag.owners[0][0];g=changed.get(primary,context.result.features[primary]['geometry'])
-        edited=LineString(arc)
-        contacts=[int(k) for k in context.tree.query(g) if int(k)!=primary and g.boundary.intersection(changed.get(int(k),context.result.features[int(k)]['geometry']).boundary).intersection(edited).length>1e-6]
-        involved.update(contacts)
-    return dict(changed=changed,arc=arc,target=target.owner if target else None,involved=sorted(involved),snapped=bool(target))
+    if len(drag.owners)>1:
+        arc,changed,_,message=bounded_drag(context.result,drag,dx,dy,tolerance,context)
+        source,target=changed
+        sections=contact_sections(context,changed[source],changed[target],arc)
+        if not sections:
+            raise ValueError('Участок не образует общую линию.')
+        return dict(changed=changed,arc=arc,target=target,shared=sections,involved=sorted(changed),
+                    snapped=False,source_arc=drag.pixels,message=message)
+    from .boundary_drag import EdgeIndex
+    if context.edge_index is None:
+        context.edge_index = EdgeIndex(context.result)
+    center = drag.pixels[int(np.argmax(drag.weights))]
+    scale = drag.length/10
+    radii = [None,scale*.6,scale*1.6]
+    if travel*2.5 > drag.length*1.05:
+        radii.insert(0,max(scale*2.2,travel/3))
+    def candidates():
+        tried = [drag]
+        for radius in radii:
+            if radius is None:
+                yield drag
+                continue
+            try:
+                section = context.edge_index.plan(*center,radius,False,context.tree,context.blocked,ignore_artifacts=True)
+            except ValueError:
+                continue
+            if section is None or section.owners!=drag.owners:
+                continue
+            if all(np.max(np.abs(section.pixels[[0,-1]]-other.pixels[[0,-1]]))>1e-6 for other in tried):
+                tried.append(section)
+                yield section
+
+    failures = []
+    for section in candidates():
+        try:
+            return attach_arc(context,section,dx,dy,tolerance,preferred)
+        except ValueError as exc:
+            failures.append(exc)
+        except GEOSException:
+            failures.append(ValueError('Не удалось согласовать контуры. Выберите более короткий участок.'))
+    raise failures[0]
 
 
-def connect_span(context,drag,tolerance,anchor='neighbor'):
-    if anchor not in ('neighbor','source'):raise ValueError('Выберите, чей контур сохранить.')
-    radius=max(tolerance*3,min(drag.length*.5,tolerance*12))
-    target=find_target(context,drag,drag.world,radius)
-    if target is None:raise ValueError('Рядом с выбранным участком нет подходящего контура. Выберите участок ближе к соседу.')
-    if anchor=='neighbor':
-        arc=np.vstack((drag.world[0],target.world,drag.world[-1]))
-        changed=assemble(context,drag,arc)
+def attach_arc(context, drag, dx, dy, tolerance, preferred):
+    moved = moved_arc(context,drag,dx,dy)
+    targets, interior = attachment_targets(context,drag,moved,tolerance,preferred)
+    owner = drag.owners[0][0]
+    failure = None
+    for target in targets:
+        try:
+            return snap_arc(context,drag,target,owner,tolerance)
+        except ValueError as exc:
+            if failure is None:
+                failure = exc
+        except GEOSException:
+            continue
+
+    for straighten in (False,True):
+        arc = adaptive_arc(context.result,drag,dx,dy,straighten=straighten)
+        try:
+            changed = assemble(context,drag,arc)
+            arc = node_intrusion(context,drag,arc,changed)
+            validate_contacts(context,changed)
+            source = changed.get(owner)
+            neighbors = set(changed) - {owner}
+            if interior is not None and neighbors != {interior}:
+                raise ValueError('Участок должен образовать общую линию внутри выбранного полигона.')
+            if len(neighbors)>1:
+                raise ValueError('Участок касается нескольких полигонов. Подведите его к одному контуру.')
+            if source is not None and neighbors:
+                joined = neighbors.pop()
+                sections = contact_sections(context,source,changed[joined],arc)
+                if sum(line.length for line in sections)>min(tolerance*.35,drag.length*.1):
+                    return dict(changed=changed,arc=arc,target=joined,involved=sorted(changed),
+                                snapped=False,shared=sections,source_arc=drag.pixels)
+        except ValueError as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
+    raise ValueError('Подведите участок ближе к границе или внутрь соседнего полигона.')
+
+
+def snap_arc(context, drag, target, owner, tolerance):
+    arc = np.vstack((drag.world[0],target.world,drag.world[-1]))
+    try:
+        changed = assemble(context,drag,arc)
         node_anchor(context,changed,target.owner,target.ring,target.pixels,target.world)
-    else:
-        world=target.world
-        reverse=Drag([(target.owner,target.ring)],world,target.pixels,np.ones(len(world)),LineString(target.pixels).length)
-        arc=np.vstack((world[0],drag.world,world[-1]));changed=assemble(context,reverse,arc,fixed=[drag.owners[0][0]])
-        node_anchor(context,changed,drag.owners[0][0],drag.owners[0][1],drag.pixels,drag.world)
+        check_connection_scope(changed,owner,target.owner)
+        validate_contacts(context,changed)
+        source = changed.get(owner)
+        if source is not None:
+            sections = contact_sections(context,source,changed[target.owner],arc)
+            if sum(line.length for line in sections) >= LineString(target.pixels).length*.95:
+                return dict(changed=changed,arc=arc,target=target.owner,
+                            involved=sorted(changed),snapped=True,shared=sections,source_arc=drag.pixels)
+    except (ValueError,GEOSException):
+        pass
+    return snap_across_gap(context,drag,target,arc,tolerance)
+
+
+def snap_across_gap(context, drag, target, arc, tolerance):
+    owner, ring = drag.owners[0]
+    source = context.result.features[owner]['geometry']
+    neighbor = context.result.features[target.owner]['geometry']
+    epsilon = abs(context.result.raster.transform.determinant)*1e-6
+    bridge = Polygon(np.vstack((arc,drag.world[::-1])))
+    pieces = list(parts(make_valid(bridge),'Polygon'))
+    if not pieces:
+        raise ValueError('Границы уже совпадают на выбранном участке.')
+    # The connectors can cross the original contour when one coast is jagged.
+    # Extend through the swept area and clip to the exact target. Neither a
+    # crossing connector nor a hole along the target should be inherited by the source.
+    joined = _polygon(context,owner,unary_union([source,*pieces]).difference(neighbor),ring)
+    if source.difference(joined).area>epsilon:
+        raise ValueError('Примыкание пересекает соседний полигон. Выберите более короткий участок.')
+    if transform_geometry(joined,context.inverse).difference(context.footprint).area>1e-6:
+        raise ValueError('Новая граница выходит за участок или попадает в область без данных.')
+    changed = {owner:joined}
     validate_contacts(context,changed)
-    return dict(changed=changed,arc=arc,target=target.owner,involved=sorted(set(changed)|{target.owner,drag.owners[0][0]}),snapped=True)
+    shared = contact_sections(context,joined,neighbor,target.world)
+    previous = transform_geometry(source.boundary,context.inverse).buffer(1e-6)
+    sections = [part for line in shared for part in parts(line.difference(previous),'LineString')]
+    expected = LineString(target.pixels).length
+    minimum = max(1e-6, min(tolerance*.45,expected*.35))
+    if max((line.length for line in sections), default=0.) < minimum or joined.difference(source).area<=epsilon:
+        raise ValueError('Выбранный участок не удалось совместить целиком с контуром соседа.')
+    transform = context.result.raster.transform
+    precision = max(abs(transform.a),abs(transform.b),abs(transform.d),abs(transform.e))*1e-6
+    trail = joined.boundary.intersection(LineString(arc).buffer(precision))
+    segments = [list(line.coords) for line in parts(trail,'LineString') if line.length>precision]
+    return dict(changed=changed,arc=None,paths=segments,target=target.owner,involved=[owner,target.owner],
+                snapped=True,shared=sections,source_arc=drag.pixels)
 
 
 def finish(context,plan):
     if not plan['changed']:raise ValueError('Границы уже совпадают на выбранном участке.')
-    features=list(context.result.features)
-    for i,g in plan['changed'].items():
-        features[i]=dict(geometry=g,properties=dict(features[i]['properties'],origin='manual_boundary',review='edited'))
-    return _result_from_features(context.result.raster,features,context.result.colors,context.result.fields)
+    from .local_topology import patch_result
+    return patch_result(context.result,plan['changed'],tree=context.tree)
 
 
 def preview(context,plan):
@@ -226,5 +400,10 @@ def preview(context,plan):
         for p in parts(delta,'Polygon'):
             pixel=transform_geometry(p,context.inverse).simplify(.12,preserve_topology=True)
             areas.append([coords(pixel.exterior.coords),*[coords(r.coords) for r in pixel.interiors]])
-    arc=[context.inverse*tuple(p) for p in plan['arc']]
-    return dict(valid=True,arc=coords(arc),areas=areas,objects=[dict(context.result.features[i]['properties']) for i in plan['involved']],snapped=plan['snapped'],target=plan['target'])
+    arc = [context.inverse*tuple(p) for p in plan['arc']] if plan['arc'] is not None else []
+    paths = [coords(context.inverse*tuple(p) for p in segment) for segment in plan.get('paths', [])]
+    message=plan.get('message','')
+    return dict(valid=True,arc=coords(arc),paths=paths,sharedArcs=[coords(line.coords) for line in plan['shared']],
+                sourceArc=coords(plan.get('source_arc',())),areas=areas,
+                limited=bool(message),message=message,
+                objects=[dict(context.result.features[i]['properties']) for i in plan['involved']],snapped=plan['snapped'],target=plan['target'])

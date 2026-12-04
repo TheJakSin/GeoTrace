@@ -86,13 +86,102 @@ def test_update_dialog_download_and_unsaved_work_guard(tmp_path,monkeypatch):
         assert b.data['updateVersion']=='9.0.0' and not launched
         b.downloadUpdate();until(lambda:b.data['updateState']=='ready',b)
         assert path.exists() and not launched
-        b.notify(dirty=True);w.request('installUpdate') if hasattr(w,'request') else QMetaObject.invokeMethod(w,'request',Qt.DirectConnection,__import__('PySide6.QtCore',fromlist=['Q_ARG']).Q_ARG('QVariant','installUpdate'))
+        from PySide6.QtCore import Q_ARG
+        b.notify(dirty=True)
+        QMetaObject.invokeMethod(w,'request',Qt.DirectConnection,Q_ARG('QVariant','installUpdate'))
         QTest.qWait(60)
+        unsaved = w.findChild(QObject,'unsavedDialog')
         assert w.property('pendingAction')=='installUpdate' and not launched
-        assert w.findChild(QObject,'unsavedDialog').property('visible')
-        QMetaObject.invokeMethod(w.findChild(QObject,'unsavedDialog'),'reject')
-        b.notify(dirty=False)
+        assert unsaved.property('visible')
+        QMetaObject.invokeMethod(unsaved,'reject')
+        QTest.qWait(200)
+        assert w.isVisible() and not launched and b.data['dirty']
+
+        project = tmp_path/'saved-before-update.geotrace'
+        b.project_path = str(project)
+        b.notify(projectPath=str(project))
+        QMetaObject.invokeMethod(w,'request',Qt.DirectConnection,Q_ARG('QVariant','installUpdate'))
+        QTest.qWait(120)
+        assert unsaved.property('visible')
+        QMetaObject.invokeMethod(unsaved,'accept')
+        until(lambda:bool(launched) and not w.isVisible(),b)
+        from geotrace.document import load_document
+        assert load_document(project,tmp_path/'opened').manual.features
         assert not warnings
+
+
+
+def test_startup_update_downloads_and_opens_installer_on_welcome(tmp_path,monkeypatch):
+    from geotrace import updates
+    from test_updates import feed
+
+    with feed() as (url,data,payload), scene(tmp_path) as (b,w,_):
+        check = updates.check_updates
+        download = updates.download_update
+        opened = []
+
+        def official_check(current,feed):
+            assert feed==updates.DEFAULT_FEED
+            return check(current,url,'win32','AMD64',local=True)
+
+        def fetch(release,folder,progress,cancel):
+            return download(release,tmp_path/'cache',progress,cancel,local=True)
+
+        def launch(release):
+            assert Path(release['path']).read_bytes()==payload
+            opened.append(release['name'])
+
+        monkeypatch.setattr(updates,'check_updates',official_check)
+        monkeypatch.setattr(updates,'download_update',fetch)
+        monkeypatch.setattr(updates,'launch_installer',launch)
+
+        b.startAutomaticUpdates()
+        until(lambda:b.data['updateState']=='ready',b)
+        assert not b.data['busy'] and not opened
+        assert data['reads']==1 and not w.property('canAutoOpenUpdate')
+
+        b.closeProject()
+        w.requestActivate()
+        until(lambda:w.property('canAutoOpenUpdate'),b)
+        b.deferUpdate()
+        assert not w.property('canAutoOpenUpdate') and not opened
+
+        # Simulate another startup with the same profile and release.
+        b.notify(updateState='idle')
+        b.startAutomaticUpdates()
+        until(lambda:b.data['updateState']=='ready',b)
+        assert not b.data['updateAutoOpen'] and data['reads']==1
+
+        # A new release may be opened automatically on a later startup.
+        data['release']['tag_name']='v1.3.0'
+        for asset in data['release']['assets']:
+            asset['name']=asset['name'].replace('1.2.0','1.3.0')
+        b.notify(updateState='idle')
+        timer=w.findChild(QObject,'automaticUpdateTimer')
+        timer.setProperty('interval',100)
+        b.startAutomaticUpdates()
+        until(lambda:bool(opened) and not w.isVisible(),b)
+        assert opened==['GeoTrace-1.3.0-build25-Windows-x64-Setup.exe']
+        assert b.settings.value('updates/lastOfferedInstaller')==opened[0]
+
+
+def test_automatic_update_can_be_disabled(tmp_path,monkeypatch):
+    from geotrace import updates
+
+    calls = []
+    def check(current,**kwargs):
+        calls.append(kwargs)
+        return dict(state='current',message='Новых версий нет.',version=current)
+
+    monkeypatch.setattr(updates,'check_updates',check)
+    with scene(tmp_path) as (b,w,_):
+        b.setAutomaticUpdates(False)
+        b.startAutomaticUpdates()
+        assert b.update_future is None and not calls
+        assert not b.settings.value('updates/automatic',True,type=bool)
+        b.checkUpdates()
+        until(lambda:b.data['updateState']=='current',b)
+        assert calls==[{}]
 
 
 def test_closing_smoothing_cancels_pending_preview(tmp_path):

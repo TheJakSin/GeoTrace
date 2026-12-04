@@ -171,6 +171,56 @@ def edit_vertex(line, point, remove=False):
     return draw_line(coords)
 
 
+def line_extension(lines, tree, source, end, cursor, tolerance):
+    """Find a visible target forward of a chosen endpoint, along its tangent."""
+    coords = list(lines[source].coords)
+    if end == 0:
+        coords.reverse()
+    start = np.asarray(coords[-1])
+    direction = start-coords[-2]
+    length = np.linalg.norm(direction)
+    if length <= 1e-9 or lines[source].is_ring:
+        return None
+    direction /= length
+    ray = LineString((start,start+direction*tolerance*8))
+    pointer = Point(cursor)
+    candidates = []
+    from .boundary_drag import parts
+    for index in tree.query(ray,predicate='intersects'):
+        if index==source:
+            continue
+        for hit in parts(ray.intersection(lines[index]),'Point'):
+            distance = hit.distance(pointer)
+            travel = hit.distance(Point(start))
+            if distance<=tolerance and travel>tolerance*.02:
+                candidates.append((distance,travel,int(index),hit.x,hit.y))
+    if not candidates:
+        return None
+    _,_,target,x,y=min(candidates)
+    point=(x,y)
+    return target,tuple(start),point,coords
+
+
+def finish_line_extension(lines, plan):
+    target,start,point,coords=plan
+    shape=draw_line([*coords,point])
+    addition=LineString((start,point))
+    if addition.intersection(LineString(coords)).length>1e-8 or not shape.is_simple:
+        raise ValueError('Продолжение пересекает собственную линию.')
+    old=lines[target]
+    positions=list(old.coords)
+    if any(math.dist(q,point)<=1e-8 for q in positions):
+        return shape,old
+    projected=old.project(Point(point))
+    travelled=0.
+    for i,(a,b) in enumerate(zip(positions,positions[1:]),1):
+        travelled+=math.dist(a,b)
+        if travelled>=projected:
+            positions.insert(i,point)
+            break
+    return shape,draw_line(positions)
+
+
 def drag_line(line, point, dx, dy, radius, single=False):
     """Insert a grab point on a long edge; bend a bounded arc or one vertex."""
     grabbed = line.project(Point(point))

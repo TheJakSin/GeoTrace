@@ -101,6 +101,9 @@ def main():
                 for window in boot_engine.rootObjects():window.close()
                 main_window.show()
                 state['revealed']=True
+                if (getattr(sys,'frozen',False) and sys.platform in ('win32','darwin')
+                        and not (args.self_check or args.screenshot or args.auto)):
+                    QTimer.singleShot(2500,backend,backend.startAutomaticUpdates)
             QTimer.singleShot(remaining,reveal)
             if args.startup_log:
                 import json

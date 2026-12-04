@@ -40,32 +40,50 @@ def build(source,path,images):
     for run in header.runs:run.font.size=Pt(9);run.font.color.rgb=RGBColor.from_string('687383')
     footer=section.footer.paragraphs[0];footer.alignment=2
     run=footer.add_run();field=OxmlElement('w:fldSimple');field.set(qn('w:instr'),'PAGE');run._r.addnext(field)
-    lines=source.read_text(encoding='utf-8').splitlines();index=0;current=''
-    image_map={'Создание проекта участка':('workspace.png','Проект двух листов с общим участком KML'),
-               'Группы полигонов':('classes.png','Управление группами проекта'),
-               'Сопоставление листов и проверка стыков':('groups.png','Соответствия исходных групп общим классам проекта'),
-               'Макет и экспорт карты':('layout.png','Окно макета перед экспортом'),
-               'Что проверено на примере':('map.png','Пример карты участка на двух исходных листах')}
+    lines=source.read_text(encoding='utf-8').splitlines()
+    index=0
+    page_break=False
+    image_heights = {'workspace.png':3.7,'sheets.png':3.65,'palette.png':3.8,'groups.png':2.8,
+                     'review.png':2.45,'brush-fields.png':2.1,'brush-map.png':1.9,
+                     'line-tools.png':3.6,'layout.png':3.75,'welcome.png':3.75,
+                     'tutorial-smoothing.png':2.8}
     def picture(file,caption):
-        file=Path(file)
-        if file.is_file():
-            paragraph=doc.add_paragraph();paragraph.paragraph_format.keep_with_next=True
-            shape=paragraph.add_run().add_picture(str(file),width=Inches(6.85))
-            shape._inline.docPr.set('descr',caption)
-            p=doc.add_paragraph(caption);p.paragraph_format.space_after=Pt(10)
-            for r in p.runs:r.font.size=Pt(9);r.italic=True
+        from PIL import Image
+        if not file.is_file():
+            raise FileNotFoundError(file)
+        with Image.open(file) as graphic:
+            ratio = graphic.width / graphic.height
+        limit = image_heights.get(file.name, 3.75)
+        paragraph=doc.add_paragraph()
+        paragraph.alignment=1
+        paragraph.paragraph_format.keep_with_next=True
+        shape=paragraph.add_run().add_picture(str(file),width=Inches(min(6.85,limit*ratio)))
+        shape._inline.docPr.set('descr',caption)
+        p=doc.add_paragraph(caption)
+        p.alignment=1
+        p.paragraph_format.space_after=Pt(10)
+        for run in p.runs:
+            run.font.size=Pt(9)
+            run.italic=True
     while index<len(lines):
         line=lines[index].strip();index+=1
         if not line:continue
+        if line=='<!-- pagebreak -->':
+            page_break=True
+            continue
         match=re.fullmatch(r'!\[([^\]]+)\]\(([^)]+)\)',line)
         if match:
-            picture(source.parent/match[2],match[1]);continue
-        if line.startswith('# '):doc.add_paragraph(line[2:],'Title');continue
-        if line.startswith('## '):
-            current=line[3:]
-            doc.add_heading(current,level=1);continue
+            picture(source.parent/match[2],match[1])
+            continue
+        heading=re.fullmatch(r'(#{1,3}) (.+)',line)
+        if heading:
+            token,title=heading.groups()
+            paragraph=doc.add_paragraph(title,'Title') if token=='#' else doc.add_heading(title,level=len(token)-1)
+            if page_break:
+                paragraph.paragraph_format.page_break_before=True
+                page_break=False
+            continue
         if line.startswith('|'):
-            if current!='Клавиши и поиск действий':doc.add_page_break()
             rows=[line]
             while index<len(lines) and lines[index].lstrip().startswith('|'):
                 rows.append(lines[index].strip());index+=1
@@ -77,15 +95,33 @@ def build(source,path,images):
             for row in parsed[1:]:
                 cells=table.add_row().cells
                 for j,value in enumerate(row):text(cells[j].paragraphs[0],value)
-            for row in table.rows:
+            border=OxmlElement('w:tblBorders')
+            for edge in ('top','left','bottom','right','insideH','insideV'):
+                rule=OxmlElement('w:'+edge)
+                rule.set(qn('w:val'),'single')
+                rule.set(qn('w:sz'),'4')
+                rule.set(qn('w:color'),'D9D9D9')
+                border.append(rule)
+            table._tbl.tblPr.append(border)
+            for row_index,row in enumerate(table.rows):
                 no_split=OxmlElement('w:cantSplit');row._tr.get_or_add_trPr().append(no_split)
                 for cell in row.cells:
+                    shading=OxmlElement('w:shd')
+                    shading.set(qn('w:fill'),'EDF3FA' if row_index==0 else 'F7F9FC' if row_index%2==0 else 'FFFFFF')
+                    cell._tc.get_or_add_tcPr().append(shading)
                     for paragraph in cell.paragraphs:
                         paragraph.paragraph_format.space_after=Pt(5)
-                        for run in paragraph.runs:run.font.size=Pt(10)
+                        for run in paragraph.runs:
+                            run.font.size=Pt(10)
+                            if row_index==0:run.bold=True
             continue
         numbered=re.match(r'^\d+\.\s+(.*)',line)
-        p=doc.add_paragraph(style='Normal')
+        p=doc.add_paragraph(style='List Bullet' if line.startswith('- ') else 'Normal')
+        if line.startswith('- '):
+            line=line[2:]
+        if page_break:
+            p.paragraph_format.page_break_before=True
+            page_break=False
         if numbered:
             p.paragraph_format.left_indent=Inches(.24)
             p.paragraph_format.first_line_indent=Inches(-.24)

@@ -19,7 +19,7 @@ from .region import polygon_parts
 from .spatial import DISPLAY_CRS, local_scale, measurements
 
 
-def preview_overlay(document, result, path, lines_path=None, outlines=False):
+def preview_overlay(document, result, path, lines_path=None, outlines=False, labels_ready=False):
     raster = result.raster
     w, h = raster.valid.shape[1], raster.valid.shape[0]
     # One rasterisation avoids allocating/compositing a full-page image for each
@@ -32,9 +32,12 @@ def preview_overlay(document, result, path, lines_path=None, outlines=False):
     for cid in document.settings.get('hidden_classes', []):
         if 0 < cid < len(lookup):
             lookup[cid, 3] = 0
-    labels=rasterize([(f['geometry'],f['properties']['class_id']) for f in result.features],
-                     out_shape=(h,w),transform=raster.transform,dtype='uint16') if result.features else np.zeros((h,w),np.uint16)
-    labels[~raster.valid]=0
+    if labels_ready:
+        labels=result.labels
+    else:
+        labels=rasterize([(f['geometry'],f['properties']['class_id']) for f in result.features],
+                         out_shape=(h,w),transform=raster.transform,dtype='uint16') if result.features else np.zeros((h,w),np.uint16)
+        labels[~raster.valid]=0
     image = Image.fromarray(lookup[labels])
     inverse = ~raster.transform
     draw=ImageDraw.Draw(image)
@@ -47,22 +50,28 @@ def preview_overlay(document, result, path, lines_path=None, outlines=False):
         if index in cuts:boundary=boundary.difference(cuts[index])
         for line in line_parts(boundary):
             draw.line([inverse*p for p in line.coords], fill=style['outline'], width=max(1, round(style['width'])))
-    image.save(path)
+    image.save(path,compress_level=2)
     if lines_path is not None:
-        lines = Image.new('RGBA', (w, h))
-        draw = ImageDraw.Draw(lines)
-        types = {t['id']: t for t in document.line_types}
-        for feature in document.clipped_lines():
-            item = types.get(feature['properties']['type_id'])
-            if item is None:
-                continue
-            style = item['style']
-            points = [inverse*p for p in feature['geometry'].coords]
-            if style['dash'] == 'solid':
-                draw.line(points, fill=style['color'], width=max(1, round(style['width'])))
-            else:
-                _dashed(draw, points, style)
-        lines.save(lines_path)
+        save_line_overlay(document,raster,lines_path)
+
+
+def save_line_overlay(document,raster,path):
+    h,w=raster.valid.shape
+    inverse=~raster.transform
+    lines=Image.new('RGBA',(w,h))
+    draw=ImageDraw.Draw(lines)
+    types={t['id']:t for t in document.line_types}
+    for feature in document.clipped_lines():
+        item=types.get(feature['properties']['type_id'])
+        if item is None:
+            continue
+        style=item['style']
+        points=[inverse*p for p in feature['geometry'].coords]
+        if style['dash']=='solid':
+            draw.line(points,fill=style['color'],width=max(1,round(style['width'])))
+        else:
+            _dashed(draw,points,style)
+    lines.save(path,compress_level=2)
 
 
 def _dashed(draw, points, style):

@@ -2,7 +2,7 @@
 import numpy as np
 from rasterio.features import rasterize
 from shapely.affinity import affine_transform
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, box
 from shapely.ops import split, unary_union
 
 from .core import Result
@@ -113,30 +113,64 @@ def merge_polygons(result, object_ids):
             parent[i] = parent[parent[i]]
             i = parent[i]
         return i
+    from shapely import set_precision, union_all
     inverse = ~result.raster.transform
+    grid = 1e-6
+    scale = max(abs(result.raster.transform.a), abs(result.raster.transform.b),
+                abs(result.raster.transform.d), abs(result.raster.transform.e))
+    rounded = {}
+    close_pairs = set()
+    boundaries = [geometry.boundary for geometry in geometries]
+    search_radius = scale*grid*2
     for i, geometry in enumerate(geometries):
-        for j in tree.query(geometry, predicate='intersects'):
+        x0,y0,x1,y1=geometry.bounds
+        vicinity=box(x0-search_radius,y0-search_radius,x1+search_radius,y1+search_radius)
+        for j in tree.query(vicinity):
             j = int(j)
             if j <= i:
                 continue
-            shared = geometry.boundary.intersection(geometries[j].boundary)
-            if not shared.is_empty and transform_geometry(shared, inverse).length > 1e-6:
+            other = geometries[j]
+            shared = boundaries[i].intersection(boundaries[j])
+            if shared.length > scale*grid:
+                parent[root(j)] = root(i)
+                continue
+            if geometry.distance(other)>scale*grid:
+                continue
+            for index in (i,j):
+                if index not in rounded:
+                    rounded[index] = set_precision(transform_geometry(geometries[index],inverse),grid)
+            contact = rounded[i].boundary.intersection(rounded[j].boundary)
+            if contact.length > 10*grid:
+                close_pairs.add((i,j))
                 parent[root(j)] = root(i)
     groups = {}
     for i in range(len(chosen)):
         groups.setdefault(root(i), []).append(i)
     removed, merged = set(), []
+    close_groups = {root(i) for i,j in close_pairs}
     for members in groups.values():
         if len(members) < 2:
             continue
         geometry = unary_union([geometries[i] for i in members])
         from .topology import clean_numeric_interiors
+        adjusted = root(members[0]) in close_groups
+        pixels = [transform_geometry(geometries[i],inverse) for i in members]
+        if adjusted:
+            united = union_all(pixels,grid_size=grid)
+            error_budget = grid*sum(piece.length for piece in pixels)*2
+            original = unary_union(pixels)
+            if united.symmetric_difference(original).area>error_budget:
+                raise ValueError('Не удалось согласовать численный зазор между полигонами.')
+            if geometry.geom_type != 'Polygon':
+                geometry = transform_geometry(united,result.raster.transform)
+        else:
+            error_budget = 0.
         geometry = clean_numeric_interiors(geometry, result.raster.transform)
         pixel = transform_geometry(geometry, inverse)
         if geometry.geom_type != 'Polygon' or not geometry.is_valid or geometry.is_empty:
             raise ValueError('Объединение создаёт некорректный полигон.')
-        total = sum(transform_geometry(geometries[i], inverse).area for i in members)
-        if abs(total-pixel.area) > max(1e-7, total*1e-10):
+        total = sum(piece.area for piece in pixels)
+        if abs(total-pixel.area) > max(1e-7, total*1e-10, error_budget):
             raise ValueError('Выбранные полигоны перекрываются. Исправьте наложение перед объединением.')
         primary = chosen[members[0]]
         properties = primary['properties'].copy()

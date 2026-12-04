@@ -65,6 +65,24 @@ def test_world_space_manual_smoothing_preserves_ids_and_custom_attributes():
     assert [f['properties'] for f in before.features]==old
 
 
+def test_manual_smoothing_can_remove_visible_steps_in_a_reduced_overview():
+    from dataclasses import replace
+    from geotrace.document import Document, Sheet
+    from test_draw_vertex import objects
+    left,right=partition()
+    before=objects([left,right,box(70,0,80,40)])
+    w,h=before.raster.source_size
+    before.raster=replace(before.raster,source_size=(w*10,h*10))
+    document=Document(sheets=[Sheet('detail','detail',before.raster)])
+    after,info=smooth_result(document,before,'smooth',70,object_ids={1})
+    assert info['changed']==2 and info['max_shift_working']>.2
+    assert after.features[2]['geometry'] is before.features[2]['geometry']
+    original=unary_union([feature['geometry'] for feature in before.features])
+    assert unary_union([feature['geometry'] for feature in after.features]).symmetric_difference(original).area<1e-10
+    area=sum(feature['geometry'].area for feature in after.features)
+    assert area==pytest.approx(original.area,abs=1e-10)
+
+
 def test_digitization_automatically_smooths_a_pixelated_closed_contact():
     from affine import Affine
     from rasterio.crs import CRS

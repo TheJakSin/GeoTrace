@@ -141,8 +141,11 @@ def main():
     import importlib.util
     if importlib.util.find_spec('PySide6.QtWebEngineQuick') is None:
         raise SystemExit('Install the full PySide6 dependency, including WebEngine, before packaging.')
-    version=__version__;number=info['number'];arch=platform.machine().lower().replace('amd64','x64')
-    if sys.platform not in ('win32','darwin'):raise SystemExit('Native Windows/macOS build required.')
+    version=__version__;number=info['number']
+    arch=platform.machine().lower()
+    arch={'amd64':'x64','x86_64':'x64','aarch64':'arm64'}.get(arch,arch)
+    if (sys.platform,arch) not in {('win32','x64'),('darwin','arm64')}:
+        raise SystemExit('Desktop installers are built for Windows x64 and macOS Apple Silicon.')
     nsis=find_nsis() if sys.platform=='win32' else None
     out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
     assets=ROOT/'build/branding';branding(assets,version,number);manual(ROOT/'build/manual');notices(ROOT/'build/notices')

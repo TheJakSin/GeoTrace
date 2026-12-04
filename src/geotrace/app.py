@@ -1,6 +1,7 @@
 import argparse
 import copy
 import csv
+import math
 from concurrent.futures import ProcessPoolExecutor
 import multiprocessing
 from pathlib import Path
@@ -94,15 +95,25 @@ def drag_job(result, drag, dx, dy, folder):
     return output
 
 
-def edit_job(result, object_ids, operation, points, folder, raster=None, draw_class=None, vector_preview=False):
+def edit_job(result, object_ids, operation, points, folder, raster=None, draw_class=None, vector_preview=False, direct=False):
     if operation == 'draw':
         output = draw_polygon(raster, result, points, draw_class)
+    elif operation in ('cut', 'erase_vertices', 'move_vertices'):
+        from .local_topology import cut_polygons, edit_vertices
+        if operation == 'cut':
+            output = cut_polygons(result, points, object_ids)
+        else:
+            nodes, dx, dy = points
+            output = edit_vertices(result, nodes,dx,dy, erase=operation=='erase_vertices', blocked=object_ids)
+        object_ids = []
     elif operation == 'vertex':
         if len(object_ids) != 1:
             raise ValueError('Выберите один полигон для перемещения вершины.')
         output = move_vertex(result, object_ids[0], points)
     else:
         output = edit_geometry(result, object_ids, operation, points)
+    if direct:
+        return output
     save_overlay(output, Path(folder) / 'edit-preview.png', outlines=not vector_preview)
     old = {f['properties']['object_id']:f for f in result.features} if result else {}
     changed_ids = [f['properties']['object_id'] for f in output.features
@@ -146,6 +157,10 @@ class Backend(QObject):
         self.pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
         self.future = None
         self.compare_enabled = False
+        self.compare_shift_candidate = False
+        application = QGuiApplication.instance()
+        if application is not None:
+            application.installEventFilter(self)
         self.shift_pending = False
         self.shift_used = False
         self.settings = settings if settings is not None else QSettings('GeoTrace', 'GeoTrace')
@@ -241,9 +256,27 @@ class Backend(QObject):
         self.compare_enabled=False
         self.timer.stop();self.autosave_timer.stop()
 
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind in (QEvent.ApplicationDeactivate, QEvent.WindowDeactivate, QEvent.MouseButtonPress, QEvent.Wheel):
+            self.compare_shift_candidate = False
+        if not self.compare_enabled:
+            return False
+        if kind == QEvent.KeyPress and not event.isAutoRepeat():
+            self.compare_shift_candidate = event.key()==Qt.Key_Shift and not (
+                event.modifiers() & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+        elif kind == QEvent.KeyRelease and not event.isAutoRepeat() and event.key()==Qt.Key_Shift:
+            candidate = self.compare_shift_candidate
+            self.compare_shift_candidate = False
+            if candidate:
+                self.compareShortcut.emit()
+        return False
+
     @Slot(bool)
     def setCompareShortcutEnabled(self,enabled):
         self.compare_enabled=enabled
+        if not enabled:
+            self.compare_shift_candidate = False
 
     @Slot()
     def triggerCompareShortcut(self):
@@ -266,17 +299,22 @@ class Backend(QObject):
         if getattr(self,'_closing',False) or not shiboken6.isValid(self):return
         if any(key in changes for key in ('rasterUrl', 'overlayUrl', 'areaUrl')):
             changes['webMapRevision'] = self.data.get('webMapRevision', 0)+1
+        if 'status' in changes:
+            changes['statusSerial'] = self.data.get('statusSerial', 0) + 1
         self.data.update(changes)
         self.changed.emit()
 
     def url(self, name):
         return QUrl.fromLocalFile(str(Path(self.temp.name) / name)).toString() + f'?v={self.revision}'
 
+    def task_executor(self, kind):
+        return self.pool
+
     def start(self, kind, func, *args):
         if self.data['busy']:
             return
         self.kind = kind
-        self.future = self.pool.submit(func, *args)
+        self.future = self.task_executor(kind).submit(func, *args)
         self.notify(busy=True, error=False,
                     status={'load': 'Читаю карту…', 'segment': 'Выделяю цветовые области и строю полигоны…',
                             'auto_preview': 'Готовлю выделение, сохраняя ручные правки…',
@@ -529,7 +567,10 @@ class Backend(QObject):
             self.notify(canRedo=False)
         if self.auto_preview is not None:
             self.reset_review()
-        self.clear_auto_preview()
+        if self.auto_preview is not None and getattr(self, "workspace_preview", False):
+            self.notify(autoStale=True)
+        else:
+            self.clear_auto_preview()
         self.edit_revision += 1
         self.notify(attributeEpoch=self.edit_revision, dirty=True, autosaveStatus='Ожидает автосохранения')
 
@@ -596,7 +637,7 @@ class Backend(QObject):
         self.review_started = None
         self.review_sites = []
         self.review_index = -1
-        self.notify(reviewCount=0,reviewPosition=0,reviewMarker={},reviewDecision='',reviewText='',reviewTool=-1,reviewActive=False)
+        self.notify(reviewCount=0,reviewPosition=0,reviewMarker={},reviewDecision='',reviewText='',reviewTool=-1,reviewActive=False,reviewSeam=False,reviewCoverage='')
 
     def reset_quality(self):
         self.reset_review()
@@ -654,7 +695,8 @@ class Backend(QObject):
         for item, target in zip(self.quality_original,self.quality_groups):
             palette.append(dict(item, enabled=target>0, target=target,
                                 label=item['label'] if target in (0,item['id']) else f"Заливка {item['id']} → {target}"))
-        self.clear_auto_preview()
+        if not getattr(self, "workspace_preview", False):
+            self.clear_auto_preview()
         self.notify(qualityPalette=palette)
 
     @Slot(int, bool)
@@ -998,8 +1040,7 @@ class Backend(QObject):
                 self.commit_geometry()
             elif self.kind == 'geometry':
                 self.edit_preview = output
-                if hasattr(output,'boundary_preview'):self.notify(connectionLive=output.boundary_preview,connectionInfo='Проверьте общую линию и примените правку.')
-                self.notify(editPreviewUrl=self.url('edit-preview.png'), editSelectionUrl='' if self.geometry_operation=='connect' else self.url('edit-selection.png'), geometryReady=True,
+                self.notify(editPreviewUrl=self.url('edit-preview.png'), editSelectionUrl='' if self.geometry_operation in ('connect','seam') else self.url('edit-selection.png'), geometryReady=True,
                             status='Предпросмотр правки. Проверьте границу и нажмите «Применить правку».')
             elif self.kind == 'prompt':
                 self.proposal = output
@@ -1026,7 +1067,7 @@ class Backend(QObject):
         except Cancelled as exc:
             self.notify(status=str(exc),error=False)
         except Exception as exc:
-            if getattr(self,'geometry_operation','')=='connect':self.notify(connectionInfo=str(exc),connectionLive={})
+            if getattr(self,'geometry_operation','')=='connect':self.notify(connectionLive={})
             self.notify(status=str(exc), error=True)
         finally:
             self.notify(busy=False,qualityBusy=False,qualityCancelPending=False)
@@ -1043,9 +1084,10 @@ class Backend(QObject):
         self.selected = -1
         colors = []
         if output is not None:
-            for i, rgb in enumerate(output.colors):
-                colors.append({'label': f'Группа {i + 1}', 'color': '#%02x%02x%02x' % tuple(rgb),
-                               'count': sum(f['properties']['class_id'] == i+1 for f in output.features)})
+            from collections import Counter
+            counts = Counter(f['properties']['class_id'] for f in output.features)
+            colors = [{'label': f'Группа {i}', 'color': '#%02x%02x%02x' % tuple(rgb), 'count': counts[i]}
+                      for i, rgb in enumerate(output.colors, 1)]
         self.mark_dirty()
         self.notify(overlayUrl=self.url('overlay.png') if output is not None else '', selectionUrl='',
                     selection={}, dirty=True, count=len(output.features) if output else 0, colors=colors,
@@ -1165,6 +1207,7 @@ class Backend(QObject):
         self.reset_editor()
         self.selected = int(matches[0]) if len(matches) else -1
         self.refresh_selection()
+        self.notify(status='',error=False)
 
     def feature_visible(self, feature):
         return True
@@ -1226,7 +1269,7 @@ class Backend(QObject):
         self.refresh_vertices()
 
     def direct_index(self):
-        if self.result is None or self.data['busy'] or self.edit_tool!=5:
+        if self.result is None or self.data['busy'] or not (self.edit_tool==5 or self.edit_tool==4 and self.data.get('vertexMode')=='drag'):
             return None
         if self.edge_index is None:
             self.edge_index = EdgeIndex(self.result)
@@ -1259,7 +1302,7 @@ class Backend(QObject):
     @Slot(float,float)
     def finishEdgeDrag(self,dx,dy):
         drag, self.edge_drag = self.edge_drag, None
-        if drag is None or self.data['busy'] or self.edit_tool!=5:
+        if drag is None or self.data['busy'] or not (self.edit_tool==5 or self.edit_tool==4 and self.data.get('vertexMode')=='drag'):
             return
         self.geometry_primary_id = None
         self.geometry_operation = 'boundary'
@@ -1299,6 +1342,7 @@ class Backend(QObject):
         self.reset_editor()
         self.selected = -1
         self.refresh_selection()
+        self.notify(status='',error=False)
 
     @Slot(float, float)
     def selectForEdit(self, x, y):
@@ -1325,7 +1369,7 @@ class Backend(QObject):
         self.invalidate_edit_preview()
         self.selected = self.edit_selected[0] if self.edit_selected else -1
         self.notify(editSelected=[dict(self.result.features[i]['properties']) for i in self.edit_selected],
-                    editPoints=[], error=False)
+                    editPoints=[], error=False, status='')
         self.refresh_selection()
         self.refresh_vertices()
 
@@ -1341,7 +1385,6 @@ class Backend(QObject):
             if additive:
                 indices = list(self.edit_selected) + [i for i in indices if i not in self.edit_selected]
             self.set_edit_selection(indices)
-            self.notify(status=f'Выбрано полигонов: {len(indices)}. Щелчок снимает или добавляет выбор.')
         except (ValueError, TypeError, OverflowError) as exc:
             self.notify(status=str(exc), error=True)
 
@@ -1356,7 +1399,8 @@ class Backend(QObject):
 
     @Slot(float, float)
     def addEditPoint(self, x, y):
-        if self.raster is None or self.data['busy'] or (self.edit_tool != 3 and not self.edit_selected):
+        if self.raster is None or self.data['busy'] or (self.edit_tool != 3 and not self.edit_selected
+                and not (self.edit_tool == 1 and getattr(self, 'workspace_preview', False))):
             return
         if not np.isfinite([x,y]).all() or len(self.edit_points) >= 256:
             return
@@ -1366,13 +1410,34 @@ class Backend(QObject):
         self.invalidate_edit_preview()
         self.notify(editPoints=[dict(x=p[0], y=p[1]) for p in self.edit_points], error=False)
 
+    @Slot(int, float, float, bool)
+    def changeDraftPoint(self, index, x, y, remove):
+        if self.data['busy'] or not 0 <= index < len(self.edit_points):
+            return
+        if not remove and not np.isfinite((x,y)).all():
+            return
+        points = list(self.edit_points)
+        if remove:
+            points.pop(index)
+        else:
+            neighbors = points[max(0,index-1):index] + points[index+1:index+2]
+            if any(math.hypot(x-px,y-py)<.01 for px,py in neighbors):
+                return
+            points[index] = (x,y)
+        self.edit_points = points
+        self.invalidate_edit_preview()
+        self.notify(editPoints=[dict(x=px,y=py) for px,py in points],status='',error=False)
+
+    @Slot()
+    def clearMapStatus(self):
+        if not self.data['busy'] and (self.data.get('status') or self.data.get('error')):
+            self.notify(status='',error=False)
+
     @Slot()
     def removeEditPoint(self):
         if self.data['busy'] or not self.edit_points:
             return
-        self.edit_points.pop()
-        self.invalidate_edit_preview()
-        self.notify(editPoints=[dict(x=p[0], y=p[1]) for p in self.edit_points])
+        self.changeDraftPoint(len(self.edit_points)-1,0.,0.,True)
 
     @Slot()
     def clearEditLine(self):
@@ -1399,16 +1464,20 @@ class Backend(QObject):
             return
         self.commit_geometry()
 
+    def install_geometry_overlay(self):
+        shutil.copyfile(Path(self.temp.name) / 'edit-preview.png', Path(self.temp.name) / 'overlay.png')
+
     def commit_geometry(self):
         try:
-            shutil.copyfile(Path(self.temp.name) / 'edit-preview.png', Path(self.temp.name) / 'overlay.png')
+            self.install_geometry_overlay()
         except OSError as exc:
             if self.kind=='drag':
                 self.edit_preview = None
             self.notify(status=str(exc), error=True)
             return
         actions = dict(merge='Объединение',split='Разделение',boundary='Общая граница',
-                       draw='Новый полигон',vertex='Перемещение вершины',connect='Соединение границ')
+                       draw='Новый полигон',vertex='Перемещение вершины',connect='Соединение границ',
+                       seam='Совмещение стыка',cut='Разрез',move_vertex='Перемещение вершины',erase_vertices='Удаление вершин',move_vertices='Перенос вершин')
         self.finish_review(actions.get(self.geometry_operation,self.geometry_operation))
         output = self.edit_preview
         self.record_undo(('result', self.result))
@@ -1425,7 +1494,7 @@ class Backend(QObject):
             self.refresh_vertices()
         # A segmentation proposal computed before this geometry edit must not be accepted later.
         self.clear_hints()
-        self.notify(status='Ручная правка применена. Можно отменить её или сохранить проект.', error=False)
+        self.notify(status=getattr(output,'edit_status','Ручная правка применена. Можно отменить её или сохранить проект.'), error=False)
 
     @Slot(str, str, result=bool)
     def saveField(self, definition, original_key):
@@ -1589,15 +1658,7 @@ class Backend(QObject):
             patch = json.loads(patch_json)
             if not isinstance(patch,dict) or not patch:
                 raise ValueError('Измените хотя бы одно поле.')
-            changes = {}
-            # Validate every field before touching any feature. Different fields
-            # may affect different objects when only-empty is enabled.
-            for key,value in patch.items():
-                _,_,planned = plan_bulk(self.result,ids,key,value,only_empty)
-                for oid,(old,new) in planned.items():
-                    if oid not in changes:
-                        changes[oid] = (old,old.copy())
-                    changes[oid][1].update({key:new[key], 'review':'edited'})
+            changes = self.plan_attribute_patch(ids,patch,only_empty)
             if not changes:
                 raise ValueError('Нет изменений: значения совпадают или заполненные поля пропущены.')
             self.pending_bulk = (self.edit_revision,changes)
@@ -1606,6 +1667,17 @@ class Backend(QObject):
         except (ValueError,TypeError,AttributeError) as exc:
             self.notify(status=str(exc),error=True)
             return False
+
+    def plan_attribute_patch(self, ids, patch, only_empty):
+        changes = {}
+        # Plan and validate every field before changing any polygon.
+        for key,value in patch.items():
+            _,_,planned = plan_bulk(self.result,ids,key,value,only_empty)
+            for identity,(previous,current) in planned.items():
+                if identity not in changes:
+                    changes[identity] = previous,previous.copy()
+                changes[identity][1].update({key:current[key],'review':'edited'})
+        return changes
 
     @Slot(str, str)
     def saveAttributes(self, note, custom_json):
