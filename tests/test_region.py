@@ -157,3 +157,23 @@ def test_invalid_kml_leaves_original_raster_untouched(tmp_path, content):
     np.testing.assert_array_equal(raster.valid, before)
     with pytest.raises(ValueError):
         set_area(raster, box(0, 0, 1, 1))
+
+
+def test_preview_is_replaced_only_after_the_new_image_is_complete(tmp_path, monkeypatch):
+    raster = sample()
+    path = tmp_path/'raster.png'
+    save_preview(raster, path)
+    previous = path.read_bytes()
+    save_original = Image.Image.save
+
+    def observe_save(image, destination, *args, **kwargs):
+        Path(destination).write_bytes(b'incomplete PNG')
+        assert path.read_bytes()==previous
+        return save_original(image,destination,*args,**kwargs)
+
+    monkeypatch.setattr(Image.Image,'save',observe_save)
+    updated = replace(raster,rgb=np.zeros_like(raster.rgb))
+    save_preview(updated,path)
+    with Image.open(path) as image:
+        assert not np.asarray(image)[:,:,:3].any()
+    assert list(tmp_path.iterdir())==[path]

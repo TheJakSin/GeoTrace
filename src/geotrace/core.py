@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import os
 import tempfile
+from time import sleep
 
 import cv2
 import fiona
@@ -128,10 +129,31 @@ def vectorize(labels, raster):
     return features
 
 
+def save_map_image(image, path):
+    """Keep the previous frame complete while Qt is still reading it."""
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.stem}-',
+                                     suffix=path.suffix, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        image.save(temporary)
+        for attempt in range(10):
+            try:
+                os.replace(temporary,path)
+                break
+            except PermissionError:
+                # A Windows image reader can briefly prevent replacement.
+                if os.name!='nt' or attempt==9:
+                    raise
+                sleep(.02)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def save_preview(raster, path):
     rgba = np.dstack((raster.rgb, raster.valid.astype(np.uint8) * 255))
     rgba[~raster.valid] = 0
-    Image.fromarray(rgba).save(path)
+    save_map_image(Image.fromarray(rgba),path)
 
 
 def save_overlay(result, path, outlines=True):
@@ -145,7 +167,7 @@ def save_overlay(result, path, outlines=True):
         geometry = feature['geometry']
         for ring in [geometry.exterior, *geometry.interiors]:
             draw.line([inverse * point for point in ring.coords], fill=(19,45,43,255), width=1)
-    image.save(path)
+    save_map_image(image,path)
 
 
 def export_gpkg(result, path):
