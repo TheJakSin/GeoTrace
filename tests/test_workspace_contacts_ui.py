@@ -17,12 +17,17 @@ def test_primary_action_keeps_first_row_and_zoom_goes_past_old_limit(tmp_path):
         action=window.findChild(QQuickItem,'linePreviewButton')
         viewport=window.findChild(QQuickItem,'mapViewport')
         QTest.qWait(120)
-        before=action.mapToScene(QPointF()).y()
+        # The main toolbar may wrap with a larger system font. The preview
+        # must stay in the first row of the map's own editing controls.
+        before=action.mapToItem(viewport,QPointF()).y()
         window.setWidth(1100)
         window.setProperty('sidebarOpen',True)
         window.setProperty('attributesPinned',True)
         QTest.qWait(120)
-        assert action.isVisible() and action.mapToScene(QPointF()).y()==before
+        after=action.mapToItem(viewport,QPointF())
+        controls=window.findChild(QQuickItem,'contextActions')
+        assert action.isVisible() and after.y()==before
+        assert controls.x()<=after.x() and after.x()+action.width()<=controls.x()+viewport.property('usableWidth')
         QMetaObject.invokeMethod(viewport,'zoomAtCenter',Qt.DirectConnection,Q_ARG('QVariant',10000.))
         assert viewport.property('zoom')==96
 
