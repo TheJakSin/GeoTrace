@@ -112,7 +112,12 @@ jobs:
             done < malformed-assets.txt
           else
             gh release create "$tag" --target "$SOURCE_SHA" --title "GeoTrace $VERSION · build $SOURCE_BUILD" --notes-file release-notes.md --draft
-            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id" > release-id.txt
+            for attempt in 1 2 3 4 5; do
+              if gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | .id" > release-id.txt && [ -s release-id.txt ]; then
+                break
+              fi
+              if [ "$attempt" -lt 5 ]; then sleep "$((attempt * 2))"; fi
+            done
           fi
           release_id=$(cat release-id.txt)
           test -n "$release_id"

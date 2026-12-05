@@ -99,14 +99,26 @@ def gradient(lab, sigma):
 def assign(lab, centers):
     labels = np.zeros(lab.shape[:2], np.uint8)
     margin = np.zeros(labels.shape, np.float32)
+    if len(centers) == 1:
+        labels.fill(1)
+        margin.fill(100)
+        return labels, margin
+    # Keep only the nearest and runner-up distances. The blocks and
+    # temporaries stay small even when many palette colours are enabled.
     for y in range(0, len(lab), 64):
-        distances = ((lab[y:y+64, :, None] - centers[None, None])**2).sum(axis=3)
-        labels[y:y+64] = distances.argmin(axis=2) + 1
-        if len(centers) > 1:
-            best = np.partition(distances, 1, axis=2)[:, :, :2]
-            margin[y:y+64] = np.sqrt(best[:, :, 1]) - np.sqrt(best[:, :, 0])
-        else:
-            margin[y:y+64] = 100
+        pixels = lab[y:y+64]
+        best = np.full(pixels.shape[:2], np.inf, dtype=lab.dtype)
+        second = best.copy()
+        local = labels[y:y+64]
+        for index, center in enumerate(centers, 1):
+            delta = pixels - center
+            np.square(delta, out=delta)
+            distance = (delta[:, :, 0] + delta[:, :, 1]) + delta[:, :, 2]
+            nearer = distance < best
+            local[nearer] = index
+            np.minimum(second, np.where(nearer, best, distance), out=second)
+            np.minimum(best, distance, out=best)
+        margin[y:y+64] = np.sqrt(second) - np.sqrt(best)
     return labels, margin
 
 
@@ -353,30 +365,72 @@ def region_partition(prepared, groups, folder):
     r=prepared.raster; valid=r.valid; labels=prepared.assignment
     checkpoint(folder, 'Выделяю внутренние области и согласую границы…', 50)
     markers=np.zeros(valid.shape,np.int32); seed_classes=[0]; seed_shades=[0]; offset=0
-    pairs = labels.astype(np.uint16)*32 + prepared.shades
-    for code in np.unique(pairs[valid]):
-        cls,shade = divmod(int(code),32)
+    # Encode valid zero as 1, reserving 0 for NoData and find_objects.
+    pairs = labels.astype(np.uint16)*32 + prepared.shades + 1
+    pairs[~valid] = 0
+    bounds = ndimage.find_objects(pairs)
+    for code, box in enumerate(bounds, 1):
+        if box is None:
+            continue
+        cls,shade = divmod(code-1,32)
         checkpoint(folder, 'Согласую внутренние оттенки и общие границы…', 50+int(16*cls/len(groups)))
-        domain=(pairs==code)&valid
-        distance=ndimage.distance_transform_edt(domain)
-        # Reserve uncertain border pixels for the watershed; only split interiors
-        # at a persistent contact. A thin fill still gets a seed if it is coherent.
-        reliable=domain & (prepared.boundary<.46) & (distance>=2*prepared.scale)
+        # The one-pixel ring of background is enough to preserve exact
+        # distances to a different fill. A crop can still touch the map edge.
+        rows, cols = box
+        window = (slice(max(0, rows.start-1), rows.stop+1),
+                  slice(max(0, cols.start-1), cols.stop+1))
+        domain = pairs[window] == code
+        seeds = markers[window]
+        distance = ndimage.distance_transform_edt(domain)
+        # Reserve uncertain border pixels for the watershed, but seed coherent
+        # thin fills even if they have no wide interior.
+        reliable = domain & (prepared.boundary[window] < .46) & (distance >= 2*prepared.scale)
         pieces,count=ndimage.label(reliable)
         areas=np.bincount(pieces.ravel())
         keep=np.flatnonzero(areas>=12*prepared.scale**2);keep=keep[keep>0]
         lookup=np.zeros(count+1,np.int32)
         lookup[keep]=np.arange(offset+1,offset+len(keep)+1)
-        local=lookup[pieces];markers[local>0]=local[local>0]
+        local=lookup[pieces]
+        placed = local > 0
+        seeds[placed] = local[placed]
         seed_classes.extend([cls]*len(keep));seed_shades.extend([shade]*len(keep));offset+=len(keep)
         components,total=ndimage.label(domain)
-        present=np.unique(components[markers>0]);present=present[present>0]
+        present=np.bincount(components[placed], minlength=total+1) > 0
         sizes=np.bincount(components.ravel())
-        missing=np.setdiff1d(np.flatnonzero(sizes>=6*prepared.scale**2),present);missing=missing[missing>0]
+        missing=np.flatnonzero((sizes >= 6*prepared.scale**2) & ~present)
+        missing=missing[missing>0]
         if len(missing):
-            positions=ndimage.maximum_position(distance+prepared.margin*.02,components,missing)
-            for y,x in positions:
-                offset+=1;markers[y,x]=offset;seed_classes.append(cls);seed_shades.append(shade)
+            boxes = ndimage.find_objects(components)
+            margin = prepared.margin[window]
+            positions = {}
+            tied = []
+            for component in missing:
+                box = boxes[component-1]
+                score = distance[box] + margin[box]*.02
+                score[components[box] != component] = -np.inf
+                best = score.argmax()
+                if np.count_nonzero(score == score.flat[best]) == 1:
+                    y, x = np.unravel_index(best, score.shape)
+                    positions[component] = (y+box[0].start, x+box[1].start)
+                else:
+                    tied.append(component)
+            if tied:
+                # The earlier array-wide ranking can break ties differently
+                # from a cropped argmax. Keep its markers when two anchors
+                # have exactly the same score so the watershed stays stable.
+                full_score = (prepared.margin*.02).astype(distance.dtype)
+                full_score[window] += distance
+                full_components = np.zeros_like(markers)
+                full_components[window] = components
+                global_positions = ndimage.maximum_position(full_score, full_components, tied)
+                del full_score, full_components
+                for component, (y, x) in zip(tied, global_positions):
+                    positions[component] = (y-window[0].start, x-window[1].start)
+            for component in missing:
+                seeds[positions[component]] = offset+1
+                offset += 1
+                seed_classes.append(cls)
+                seed_shades.append(shade)
     # Every disconnected NoData island must have a seed, including tiny masks.
     domains,total=ndimage.label(valid)
     unseeded=np.setdiff1d(np.arange(1,total+1),np.unique(domains[markers>0]))
@@ -578,30 +632,39 @@ def refine_contacts(objects, prepared, folder=None):
             faces = same[::2].sum(axis=0)
             possible = (faces == 2) | (faces == 3)
             changes = (ring != np.roll(ring,1,axis=0)).sum(axis=0)
-            candidate = ring[np.argmax(~same,axis=0), np.arange(len(x))]
+            candidate = ring[np.argmax(~same, axis=0), np.arange(len(x))]
             possible &= (changes == 2) & (candidate > 0)
+            if not possible.any():
+                continue
+            row, col = y[possible], x[possible]
+            old, candidate = old[possible], candidate[possible]
             # A positive gain puts more boundary length on supported ink edges.
-            cost = np.stack([1. - .85*np.maximum(prepared.boundary[y,x], prepared.boundary[y+dy,x+dx])
-                             for dy,dx in offsets[::2]])
-            gain = (cost*(1-2*same[::2].astype(np.int8))).sum(axis=0)
-            gain += .14*((old != base[y,x]).astype(np.float32) - (candidate != base[y,x]))
+            edge_evidence = prepared.boundary[row, col]
+            cost = np.stack([1. - .85*np.maximum(edge_evidence, prepared.boundary[row+dy, col+dx])
+                             for dy, dx in offsets[::2]])
+            gain = (cost*(1-2*same[::2, possible].astype(np.int8))).sum(axis=0)
+            gain += .14*((old != base[row, col]).astype(np.float32) - (candidate != base[row, col]))
             if colour_model is not None:
                 colours, readable, models, supported = colour_model
-                eligible = (readable[y, x] & supported[old] & supported[candidate]
+                eligible = (readable[row, col] & supported[old] & supported[candidate]
                             & (np.linalg.norm(models[old]-models[candidate], axis=1) >= 3))
                 if eligible.any():
-                    pixels = colours[y[eligible], x[eligible]].astype(np.float32)
+                    ry, rx = row[eligible], col[eligible]
+                    pixels = colours[ry, rx].astype(np.float32)
                     pixels[:, 0] *= .4
                     previous = np.linalg.norm(pixels-models[old[eligible]], axis=1)
                     proposed = np.linalg.norm(pixels-models[candidate[eligible]], axis=1)
-                    # A readable fill can resolve weak staircase/ink ties, but
-                    # its vote stays below the 0.85 ink-edge evidence. Ink,
-                    # unsupported small regions and unrelated glyph colours
-                    # retain the original line/geometry/prior decision.
-                    gain[eligible] += (.35*np.clip((previous-proposed)/8, -1, 1)
-                                       * (np.minimum(previous, proposed) <= 10))
-            take = possible & (gain > .02)
-            current[y[take],x[take]] = candidate[take]
+                    # Allow a closer fill to win on a weak contact only when
+                    # the local paper strongly matches one supported model.
+                    # Ambiguous paper and strongly marked edges keep their
+                    # prior balance of colour, contour and ink evidence.
+                    fit = np.minimum(previous, proposed)
+                    gap = np.abs(previous - proposed)
+                    confidence = np.clip((6-fit)/4, 0, 1) * np.clip((gap-8)/8, 0, 1)
+                    weight = .35 + .35*confidence*(1-edge_evidence[eligible])
+                    gain[eligible] += weight*np.clip((previous-proposed)/8, -1, 1)*(fit <= 10)
+            take = gain > .02
+            current[row[take], col[take]] = candidate[take]
             moves += int(take.sum())
         if not moves:
             break

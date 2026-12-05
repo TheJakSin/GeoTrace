@@ -351,3 +351,78 @@ def test_cancellation_is_checked_between_progress_write_retries(tmp_path, monkey
     monkeypatch.setattr(quality.time, 'sleep', lambda _: None)
     with pytest.raises(Cancelled):
         quality.checkpoint(tmp_path, 'Остановить', 50)
+
+
+def test_palette_distances_match_full_search_with_ties():
+    from geotrace.quality import assign
+
+    rng = np.random.default_rng(42)
+    pixels = rng.uniform(0, 100, (73, 31, 3)).astype(np.float32)
+    centers = rng.uniform(0, 100, (24, 3)).astype(np.float32)
+    centers[1] = centers[0]
+    pixels[-1, -1] = centers[0]
+    distances = np.square(pixels[:, :, None] - centers).sum(axis=3)
+    nearest = np.partition(distances, 1, axis=2)[:, :, :2]
+    labels, margin = assign(pixels, centers)
+    np.testing.assert_array_equal(labels, distances.argmin(axis=2) + 1)
+    np.testing.assert_array_equal(margin, np.sqrt(nearest[:, :, 1]) - np.sqrt(nearest[:, :, 0]))
+
+
+def test_readable_fill_can_correct_weak_contact_without_moving_other_pixels(monkeypatch):
+    from types import SimpleNamespace
+    from geotrace import quality
+
+    regions = np.ones((50, 64), np.int32)
+    regions[:24, 32:] = 2
+    regions[24:, 31:] = 2
+    position = (24, 31)
+    evidence = np.zeros(regions.shape, np.float32)
+    evidence[23, 31] = evidence[24, 30] = .25
+    readable = np.zeros(regions.shape, bool)
+    readable[position] = True
+    paper = np.zeros((*regions.shape, 3), np.uint8)
+    paper[position] = [200, 104, 161]
+    models = np.array([[0, 0, 0], [80, 104, 161], [80, 130, 133]], np.float32)
+    supported = np.array([False, True, True])
+    monkeypatch.setattr(quality, '_contact_colour_model', lambda *args: (paper, readable, models, supported))
+    prepared = SimpleNamespace(raster=SimpleNamespace(valid=np.ones_like(readable)),
+                               scale=1., boundary=evidence)
+
+    expected = regions.copy()
+    expected[position] = 1
+    np.testing.assert_array_equal(quality.refine_contacts(regions, prepared), expected)
+    readable[position] = False
+    np.testing.assert_array_equal(quality.refine_contacts(regions, prepared), regions)
+
+
+def test_cropped_seed_search_preserves_equal_score_anchor(monkeypatch):
+    from types import SimpleNamespace
+    from scipy import ndimage
+    from geotrace import quality
+
+    shape = (33, 55)
+    fill = np.zeros(shape, bool)
+    fill[12, 14:29] = True
+    fill[20:27, 35] = True
+    labels, _ = ndimage.label(fill)
+    margin = np.zeros(shape, np.float32)
+    margin[23, 35] = 4
+    expected = ndimage.maximum_position(ndimage.distance_transform_edt(fill) + margin*.02,
+                                        labels, [1, 2])
+    boundary = np.zeros(shape, np.float32)
+    prepared = SimpleNamespace(
+        raster=SimpleNamespace(valid=np.ones(shape, bool)),
+        assignment=np.where(fill, 2, 1).astype(np.uint8),
+        shades=np.zeros(shape, np.uint8),
+        scale=1., boundary=boundary, line_evidence=boundary, margin=margin,
+        lab=np.zeros((*shape, 3), np.float32), sampled=True, palette=[],
+    )
+    watershed = quality.watershed
+
+    def inspect_anchors(evidence, markers, **kwargs):
+        assert np.count_nonzero(markers[fill]) == 2
+        assert all(markers[position] > 0 for position in expected)
+        return watershed(evidence, markers, **kwargs)
+
+    monkeypatch.setattr(quality, 'watershed', inspect_anchors)
+    quality.region_partition(prepared, [1, 2], None)
